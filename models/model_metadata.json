@@ -1,0 +1,100 @@
+{
+  "project": "TerraSpectra",
+  "training_timestamp": "2026-11-28 17:36:32",
+  "champion_classifier": "HistGradientBoosting",
+  "champion_classifier_metrics": {
+    "Model": "HistGradientBoosting",
+    "CV_F1_Mean": 0.9483614195563016,
+    "CV_F1_Std": 0.017368137651930387,
+    "Test_Accuracy": 0.9541666666666667,
+    "Test_F1_Macro": 0.9545295074263127,
+    "Train_Time_Sec": 12.598
+  },
+  "champion_regressor": "HistGradientBoosting Regressor",
+  "champion_regressor_metrics": {
+    "Model": "HistGradientBoosting Regressor",
+    "Test_MAE": 2.748808952491502,
+    "Test_RMSE": 3.8222540375284066,
+    "Test_R2": 0.9812440024775076,
+    "Train_Time_Sec": 1.214
+  },
+  "n_samples_train": 960,
+  "n_samples_test": 240,
+  "n_features_engineered": 19,
+  "top_diagnostic_bands_nm": [
+    756,
+    752,
+    632,
+    408,
+    660,
+    672,
+    688,
+    656,
+    680,
+    920
+  ],
+  "classes": [
+    "Healthy",
+    "Leaf_Blight",
+    "Powdery_Mildew",
+    "Stripe_Rust"
+  ],
+  "all_classifiers_benchmark": [
+    {
+      "Model": "Logistic Regression",
+      "CV_F1_Mean": 0.9009364806996698,
+      "CV_F1_Std": 0.030728374094465636,
+      "Test_Accuracy": 0.8875,
+      "Test_F1_Macro": 0.8896828801221077,
+      "Train_Time_Sec": 5.417
+    },
+    {
+      "Model": "Decision Tree",
+      "CV_F1_Mean": 0.8843276883008239,
+      "CV_F1_Std": 0.024718655316734357,
+      "Test_Accuracy": 0.875,
+      "Test_F1_Macro": 0.8761488705454222,
+      "Train_Time_Sec": 0.084
+    },
+    {
+      "Model": "Random Forest",
+      "CV_F1_Mean": 0.9226944154699496,
+      "CV_F1_Std": 0.023027547130221416,
+      "Test_Accuracy": 0.9208333333333333,
+      "Test_F1_Macro": 0.9215110610301174,
+      "Train_Time_Sec": 2.316
+    },
+    {
+      "Model": "Support Vector Machine (RBF)",
+      "CV_F1_Mean": 0.5614751944575248,
+      "CV_F1_Std": 0.015894206802820658,
+      "Test_Accuracy": 0.5541666666666667,
+      "Test_F1_Macro": 0.5540016647135488,
+      "Train_Time_Sec": 2.084
+    },
+    {
+      "Model": "HistGradientBoosting",
+      "CV_F1_Mean": 0.9483614195563016,
+      "CV_F1_Std": 0.017368137651930387,
+      "Test_Accuracy": 0.9541666666666667,
+      "Test_F1_Macro": 0.9545295074263127,
+      "Train_Time_Sec": 12.598
+    }
+  ],
+  "all_regressors_benchmark": [
+    {
+      "Model": "Random Forest Regressor",
+      "Test_MAE": 3.364020897741996,
+      "Test_RMSE": 4.709547464631807,
+      "Test_R2": 0.9715252823090209,
+      "Train_Time_Sec": 1.418
+    },
+    {
+      "Model": "HistGradientBoosting Regressor",
+      "Test_MAE": 2.748808952491502,
+      "Test_RMSE": 3.8222540375284066,
+      "Test_R2": 0.9812440024775076,
+      "Train_Time_Sec": 1.214
+    }
+  ]
+}
