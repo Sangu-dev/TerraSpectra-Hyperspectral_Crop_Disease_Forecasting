@@ -8,11 +8,17 @@ Performs 5-fold Stratified Cross-Validation, selects champion models, and serial
 
 import json
 import os
+import sys
 import time
-from typing import Dict, Tuple
+from typing import Any, Dict
 import joblib
 import numpy as np
 import pandas as pd
+
+# Ensure project root is in sys.path when executed directly as a script
+if __package__ is None or __package__ == "":
+    sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+
 from sklearn.ensemble import (
     HistGradientBoostingClassifier,
     HistGradientBoostingRegressor,
@@ -42,7 +48,7 @@ def train_and_benchmark_models(
     models_dir: str = "models",
     processed_dir: str = "dataset/processed",
     random_state: int = 42,
-) -> Dict[str, any]:
+) -> Dict[str, Any]:
     """Execute complete training, benchmarking, and model serialization workflow.
 
     Returns:

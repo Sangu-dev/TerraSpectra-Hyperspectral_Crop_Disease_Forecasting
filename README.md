@@ -3,10 +3,8 @@
 [![Python](https://img.shields.io/badge/Python-3.11+-blue?logo=python&logoColor=white)](https://www.python.org/)
 [![Scikit-Learn](https://img.shields.io/badge/Scikit--Learn-1.6+-F7931E?logo=scikit-learn&logoColor=white)](https://scikit-learn.org/)
 [![Streamlit](https://img.shields.io/badge/Streamlit-1.40+-FF4B4B?logo=streamlit&logoColor=white)](https://streamlit.io/)
-[![Tests](https://img.shields.io/badge/Tests-15%2F15%20Passing-2ea44f)](tests/)
+[![Tests](https://img.shields.io/badge/Tests-17%2F17%20Passing-2ea44f)](tests/)
 [![License](https://img.shields.io/badge/License-CC--BY--4.0-lightgrey)](https://creativecommons.org/licenses/by/4.0/)
-
-> **Internship Project** · Data Associate L1 Intern · Infotact Solutions · Nov 10 – Dec 10, 2026
 
 ---
 
@@ -153,11 +151,13 @@ pip install -r requirements.txt
 ### Run
 
 ```bash
-# Train models
+# Train models (module execution or direct script)
 python -m src.train
+# or: python src/train.py
 
-# Evaluate & generate figures
+# Evaluate & generate figures (module execution or direct script)
 python -m src.evaluate
+# or: python src/evaluate.py
 
 # Run test suite
 pytest tests/ -v

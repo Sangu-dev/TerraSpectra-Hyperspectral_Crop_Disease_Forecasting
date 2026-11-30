@@ -7,7 +7,7 @@ Implements physics-informed spectral signal processing:
 4. Leakage-free feature scaling and stratified partitioning.
 """
 
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 from scipy.signal import savgol_filter
@@ -162,7 +162,7 @@ def split_and_partition_data(
     band_columns: List[str],
     test_size: float = 0.2,
     random_state: int = 42,
-) -> Dict[str, any]:
+) -> Dict[str, Any]:
     """Perform stratified split and save processed datasets.
 
     Args:

@@ -276,8 +276,8 @@ def main():
                     mime="text/csv",
                 )
         else:
-            st.info("No file uploaded. You can test batch processing using the built-in test features partition:")
-            if st.button("Process Built-In Test Partition (240 Samples)"):
+            st.info("No file uploaded. You can test batch processing using a sample batch from the benchmark dataset:")
+            if st.button("Process Benchmark Sample Batch (50 Samples)"):
                 test_csv = "dataset/raw/wheat_hyperspectral_signatures.csv"
                 if os.path.exists(test_csv):
                     sample_batch = pd.read_csv(test_csv).sample(50, random_state=42)

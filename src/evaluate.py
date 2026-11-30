@@ -6,12 +6,18 @@ regression scatter plots, and publication-quality spectral figures saved to repo
 
 import json
 import os
-from typing import Dict
+import sys
+from typing import Any, Dict, List
 import joblib
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import seaborn as sns
+
+# Ensure project root is in sys.path when executed directly as a script
+if __package__ is None or __package__ == "":
+    sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+
 from sklearn.metrics import (
     classification_report,
     confusion_matrix,
@@ -35,7 +41,7 @@ plt.rcParams["axes.linewidth"] = 0.8
 
 
 def plot_mean_spectral_signatures(
-    df: pd.DataFrame, band_cols: list, wavelengths: np.ndarray, save_path: str
+    df: pd.DataFrame, band_cols: List[str], wavelengths: np.ndarray, save_path: str
 ) -> None:
     """Plot mean reflectance spectrum for each disease class with +/- 1 std shade."""
     plt.figure(figsize=(10, 6), dpi=300)
@@ -83,7 +89,7 @@ def plot_mean_spectral_signatures(
 
 
 def plot_red_edge_derivatives(
-    df: pd.DataFrame, band_cols: list, wavelengths: np.ndarray, save_path: str
+    df: pd.DataFrame, band_cols: List[str], wavelengths: np.ndarray, save_path: str
 ) -> None:
     """Plot first derivative (dR/dlambda) highlighting Red Edge inflection shift."""
     plt.figure(figsize=(9, 5.5), dpi=300)
@@ -125,7 +131,7 @@ def plot_red_edge_derivatives(
 
 
 def plot_confusion_matrix_heatmap(
-    y_true: np.ndarray, y_pred: np.ndarray, classes: list, save_path: str
+    y_true: np.ndarray, y_pred: np.ndarray, classes: List[str], save_path: str
 ) -> None:
     """Plot formatted confusion matrix with counts and percentages."""
     cm = confusion_matrix(y_true, y_pred, labels=classes)
@@ -159,7 +165,7 @@ def plot_confusion_matrix_heatmap(
 
 
 def plot_multiclass_roc(
-    y_true: np.ndarray, y_prob: np.ndarray, classes: list, save_path: str
+    y_true: np.ndarray, y_prob: np.ndarray, classes: List[str], save_path: str
 ) -> Dict[str, float]:
     """Plot multi-class ROC curves and compute AUC for each disease."""
     y_bin = label_binarize(y_true, classes=classes)
@@ -224,7 +230,7 @@ def evaluate_system(
     processed_dir: str = "dataset/processed",
     models_dir: str = "models",
     figures_dir: str = "reports/figures",
-) -> Dict[str, any]:
+) -> Dict[str, Any]:
     """Execute complete diagnostic evaluation and figure generation workflow."""
     os.makedirs(figures_dir, exist_ok=True)
     print("=" * 70)

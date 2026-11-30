@@ -4,7 +4,7 @@ Extracts biophysically grounded narrowband vegetation indices, Red Edge inflecti
 metrics, and performs leakage-free dimensionality reduction (PCA and band selection).
 """
 
-from typing import Dict, List, Optional, Tuple
+from typing import List, Optional
 import numpy as np
 import pandas as pd
 from sklearn.decomposition import PCA
@@ -27,6 +27,12 @@ def compute_vegetation_indices(spectra: np.ndarray, wavelengths: np.ndarray) -> 
     Returns:
         DataFrame of calculated vegetation indices for each sample.
     """
+    if spectra.ndim != 2:
+        raise ValueError(f"Expected 2D spectra array of shape [n_samples, n_bands], got {spectra.ndim}D array.")
+    if len(wavelengths) != spectra.shape[1]:
+        raise ValueError(
+            f"Dimension mismatch: wavelengths length ({len(wavelengths)}) != spectra band count ({spectra.shape[1]})."
+        )
     # Find nearest band indices
     idx_500 = find_nearest_band_idx(wavelengths, 500)
     idx_531 = find_nearest_band_idx(wavelengths, 531)
@@ -146,6 +152,8 @@ class HyperspectralFeatureExtractor:
         """
         if not self.is_fitted:
             raise RuntimeError("Feature extractor must be fitted on training data before transform().")
+        if wavelengths is None:
+            raise ValueError("Wavelengths array must be provided for vegetation index extraction.")
 
         vi_df = compute_vegetation_indices(X, wavelengths)
         pca_features = self.pca.transform(X)
@@ -155,6 +163,8 @@ class HyperspectralFeatureExtractor:
 
     def fit_transform(self, X_train: np.ndarray, y_train: Optional[np.ndarray] = None, wavelengths: Optional[np.ndarray] = None) -> np.ndarray:
         """Fit on train and transform."""
+        if wavelengths is None:
+            raise ValueError("Wavelengths array must be provided for feature extraction.")
         return self.fit(X_train, y_train, wavelengths).transform(X_train, wavelengths)
 
 

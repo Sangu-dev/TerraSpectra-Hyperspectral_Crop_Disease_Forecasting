@@ -51,6 +51,14 @@ def test_invalid_input_spectrum_raises_error(engine):
         engine.predict_single_spectrum(invalid_spectrum)
 
 
+def test_nan_input_spectrum_raises_error(engine):
+    # NaN value in spectrum should be rejected
+    invalid_spectrum = np.random.uniform(0.1, 0.5, 151)
+    invalid_spectrum[10] = np.nan
+    with pytest.raises(ValueError, match="NaN or infinite"):
+        engine.predict_single_spectrum(invalid_spectrum)
+
+
 def test_batch_prediction(engine):
     df = pd.read_csv("dataset/raw/wheat_hyperspectral_signatures.csv").head(10)
     batch_results = engine.predict_batch(df)
@@ -59,4 +67,10 @@ def test_batch_prediction(engine):
     assert "predicted_condition" in batch_results.columns
     assert "predicted_dsi" in batch_results.columns
     assert "predicted_risk_level" in batch_results.columns
+
+
+def test_batch_prediction_missing_columns_raises_error(engine):
+    df = pd.DataFrame({"dummy_col": [1, 2, 3]})
+    with pytest.raises(ValueError, match="missing .* required band columns"):
+        engine.predict_batch(df)
 

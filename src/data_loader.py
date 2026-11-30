@@ -6,7 +6,7 @@ checks for hyperspectral crop disease data cubes and spectral signature matrices
 
 import json
 import os
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
@@ -72,7 +72,7 @@ class HyperspectralDataLoader:
         # Ensure band columns are strictly ordered by ascending wavelength
         self.band_columns = [f"band_{wl}" for wl in self.wavelengths]
 
-    def validate_dataset(self) -> Dict[str, any]:
+    def validate_dataset(self) -> Dict[str, Any]:
         """Perform comprehensive data integrity and domain validation.
 
         Checks:

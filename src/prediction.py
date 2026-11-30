@@ -4,9 +4,8 @@ Loads serialized pipeline artifacts and delivers real-time disease diagnosis,
 calibrated probabilities, continuous severity index (DSI %), and pre-symptomatic risk rating.
 """
 
-import json
 import os
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 import joblib
 import numpy as np
 import pandas as pd
@@ -84,7 +83,7 @@ class TerraSpectraInferenceEngine:
                 "Severe tissue breakdown and mesophyll collapse. Isolate affected plot; yield loss imminent.",
             )
 
-    def predict_single_spectrum(self, spectrum: Union[np.ndarray, List[float]]) -> Dict[str, any]:
+    def predict_single_spectrum(self, spectrum: Union[np.ndarray, List[float]]) -> Dict[str, Any]:
         """Run complete inference on a single 151-band hyperspectral reflectance signature.
 
         Args:
@@ -100,6 +99,9 @@ class TerraSpectraInferenceEngine:
             raise ValueError(
                 f"Input spectrum has {spectrum_arr.shape[1]} bands; expected {expected_bands} bands."
             )
+
+        if np.isnan(spectrum_arr).any() or np.isinf(spectrum_arr).any():
+            raise ValueError("Input spectrum contains NaN or infinite values.")
 
         if np.any(spectrum_arr < 0.0) or np.any(spectrum_arr > 1.0):
             raise ValueError("Reflectance values must be bounded between 0.0 and 1.0.")
@@ -143,7 +145,24 @@ class TerraSpectraInferenceEngine:
 
     def predict_batch(self, df: pd.DataFrame) -> pd.DataFrame:
         """Run batch inference on multiple samples from a dataframe."""
+        if not isinstance(df, pd.DataFrame):
+            raise TypeError("Expected input to be a pandas DataFrame.")
+        if df.empty:
+            raise ValueError("Input DataFrame is empty.")
+
+        missing_cols = [c for c in self.band_columns if c not in df.columns]
+        if missing_cols:
+            raise ValueError(
+                f"Input dataframe is missing {len(missing_cols)} required band columns (e.g. {missing_cols[:3]})."
+            )
+
         spectra = df[self.band_columns].values.astype(np.float64)
+
+        if np.isnan(spectra).any() or np.isinf(spectra).any():
+            raise ValueError("Input spectral bands contain NaN or infinite values.")
+        if np.any(spectra < 0.0) or np.any(spectra > 1.0):
+            raise ValueError("Reflectance values must be bounded between 0.0 and 1.0.")
+
         X_feats = self.feature_extractor.transform(spectra, self.wavelengths)
 
         preds = self.classifier.predict(X_feats)
