@@ -3,8 +3,7 @@
 import os
 import pytest
 import numpy as np
-import pandas as pd
-from src.data_loader import HyperspectralDataLoader, load_raw_dataset
+from src.data_loader import HyperspectralDataLoader
 
 
 @pytest.fixture
