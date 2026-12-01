@@ -70,7 +70,7 @@ TerraSpectra-Hyperspectral_Crop_Disease_Forecasting/
 ├── app/
 │   └── streamlit_app.py       # Interactive web demonstration
 │
-├── tests/                     # Automated pytest suite — 15/15 passing
+├── tests/                     # Automated pytest suite — 17/17 passing
 ├── scripts/                   # Dataset generation & notebook build scripts
 │
 ├── IMPLEMENTATION_PLAN.md
