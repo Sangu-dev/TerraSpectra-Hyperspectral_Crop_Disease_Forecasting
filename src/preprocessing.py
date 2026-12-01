@@ -74,6 +74,8 @@ def multiplicative_scatter_correction(
     for i in range(spectra.shape[0]):
         fit = np.polyfit(reference, spectra[i, :], 1, full=True)
         slope, intercept = fit[0][0], fit[0][1]
+        if np.isclose(slope, 0.0):
+            raise ValueError(f"Zero slope encountered during MSC fitting at sample index {i}.")
         corrected[i, :] = (spectra[i, :] - intercept) / slope
 
     return corrected, reference
@@ -163,7 +165,7 @@ def split_and_partition_data(
     test_size: float = 0.2,
     random_state: int = 42,
 ) -> Dict[str, Any]:
-    """Perform stratified split and save processed datasets.
+    """Perform stratified train/test split on the hyperspectral DataFrame.
 
     Args:
         df: Raw DataFrame containing spectral bands and metadata.

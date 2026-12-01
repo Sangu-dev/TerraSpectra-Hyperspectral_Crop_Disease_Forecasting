@@ -135,7 +135,8 @@ def plot_confusion_matrix_heatmap(
 ) -> None:
     """Plot formatted confusion matrix with counts and percentages."""
     cm = confusion_matrix(y_true, y_pred, labels=classes)
-    cm_norm = cm.astype("float") / cm.sum(axis=1)[:, np.newaxis]
+    row_sums = cm.sum(axis=1)[:, np.newaxis]
+    cm_norm = np.divide(cm.astype("float"), row_sums, out=np.zeros_like(cm, dtype=float), where=row_sums != 0)
 
     annot = np.empty_like(cm).astype(str)
     for i in range(cm.shape[0]):

@@ -87,6 +87,8 @@ def compute_vegetation_indices(spectra: np.ndarray, wavelengths: np.ndarray) -> 
     deriv1 = savgol_filter(spectra, window_length=11, polyorder=2, deriv=1, axis=1)
     re_mask = (wavelengths >= 690) & (wavelengths <= 750)
     re_indices = np.where(re_mask)[0]
+    if len(re_indices) == 0:
+        raise ValueError("Wavelength range must include the Red Edge region (690-750 nm).")
 
     re_inflection_wl = []
     re_amplitude = []

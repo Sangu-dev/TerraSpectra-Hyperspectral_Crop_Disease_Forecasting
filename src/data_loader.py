@@ -88,6 +88,9 @@ class HyperspectralDataLoader:
         if self.raw_df is None:
             self.load_data()
 
+        if self.raw_df.empty:
+            raise ValueError("Dataset is empty; at least one sample is required.")
+
         # 1. Band count check
         n_bands = len(self.band_columns)
         if n_bands < 50:
