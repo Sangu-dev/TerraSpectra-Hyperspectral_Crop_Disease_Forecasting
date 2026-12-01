@@ -220,13 +220,18 @@ def main():
                 ax.axvspan(700, 750, color="#ff9800", alpha=0.1, label="Red Edge Slope")
                 ax.axvspan(940, 990, color="#00bcd4", alpha=0.1, label="Water Dip (970 nm)")
 
-                ax.set_title(f"Sample: {selected_sample_id} | Actual: {actual_cond} (DSI: {actual_dsi}%)", fontsize=10, fontweight="bold")
+                ax.set_title(
+                    f"Sample: {selected_sample_id} | Actual: {actual_cond} (DSI: {actual_dsi}%, DPI: {actual_dpi})",
+                    fontsize=10,
+                    fontweight="bold",
+                )
                 ax.set_xlabel("Wavelength (nm)", fontsize=9, fontweight="bold")
                 ax.set_ylabel("Reflectance (0.0 - 1.0)", fontsize=9, fontweight="bold")
                 ax.set_ylim(0.0, 0.75)
                 ax.legend(loc="upper left", fontsize=8, framealpha=0.8)
                 plt.tight_layout()
                 st.pyplot(fig)
+                plt.close(fig)
 
             with c_vi:
                 st.markdown("#### Biophysical Vegetative Indices")
@@ -244,6 +249,8 @@ def main():
                 st.markdown("#### Class Probabilities")
                 prob_data = pd.DataFrame(list(result["class_probabilities"].items()), columns=["Disease", "Probability"])
                 st.bar_chart(prob_data.set_index("Disease"))
+        else:
+            st.warning("Benchmark dataset not found at `dataset/raw/wheat_hyperspectral_signatures.csv`.")
 
     # -------------------------------------------------------------
     # MODULE 2: BATCH SPECTRAL ANALYSIS
@@ -261,20 +268,23 @@ def main():
             if len(band_cols) != len(engine.wavelengths):
                 st.error(f"Uploaded file has {len(band_cols)} bands, expected {len(engine.wavelengths)} bands.")
             else:
-                with st.spinner("Processing batch inference..."):
-                    results_df = engine.predict_batch(batch_df)
+                try:
+                    with st.spinner("Processing batch inference..."):
+                        results_df = engine.predict_batch(batch_df)
+                except (ValueError, TypeError) as exc:
+                    st.error(f"Batch validation error: {exc}")
+                else:
+                    st.success("Batch processing completed successfully!")
+                    display_cols = [c for c in ["sample_id", "condition", "predicted_condition", "confidence", "predicted_dsi", "predicted_risk_level"] if c in results_df.columns]
+                    st.dataframe(results_df[display_cols].head(50), use_container_width=True)
 
-                st.success("Batch processing completed successfully!")
-                display_cols = [c for c in ["sample_id", "condition", "predicted_condition", "confidence", "predicted_dsi", "predicted_risk_level"] if c in results_df.columns]
-                st.dataframe(results_df[display_cols].head(50), use_container_width=True)
-
-                csv_data = results_df.to_csv(index=False).encode("utf-8")
-                st.download_button(
-                    label="📥 Download Enriched Predictions (CSV)",
-                    data=csv_data,
-                    file_name="terraspectra_batch_predictions.csv",
-                    mime="text/csv",
-                )
+                    csv_data = results_df.to_csv(index=False).encode("utf-8")
+                    st.download_button(
+                        label="📥 Download Enriched Predictions (CSV)",
+                        data=csv_data,
+                        file_name="terraspectra_batch_predictions.csv",
+                        mime="text/csv",
+                    )
         else:
             st.info("No file uploaded. You can test batch processing using a sample batch from the benchmark dataset:")
             if st.button("Process Benchmark Sample Batch (50 Samples)"):
@@ -284,6 +294,8 @@ def main():
                     results_df = engine.predict_batch(sample_batch)
                     display_cols = ["sample_id", "condition", "predicted_condition", "confidence", "predicted_dsi", "predicted_risk_level"]
                     st.dataframe(results_df[display_cols], use_container_width=True)
+                else:
+                    st.warning("Benchmark dataset not found at `dataset/raw/wheat_hyperspectral_signatures.csv`.")
 
     # -------------------------------------------------------------
     # MODULE 3: SPECTRAL SIGNATURE EXPLORER
