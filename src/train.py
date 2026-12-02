@@ -33,7 +33,9 @@ from sklearn.metrics import (
     mean_squared_error,
     r2_score,
 )
-from sklearn.model_selection import StratifiedKFold, cross_val_score
+from sklearn.model_selection import KFold, StratifiedKFold, cross_val_score, cross_validate
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVC
 from sklearn.tree import DecisionTreeClassifier
 
@@ -80,21 +82,27 @@ def train_and_benchmark_models(
     y_risk_test = splits["y_risk_test"]
     print(f"[2/7] Stratified split: {len(X_train_raw)} train samples, {len(X_test_raw)} test samples.")
 
-    # 3. Fit preprocessing strictly on train partition (zero data leakage)
+    # 3. Fit spectral denoiser strictly on train partition (keeps physical [1e-6, 1.0] reflectance for VIs)
     preprocessor = SpectralPreprocessor(
-        use_sg=True, sg_window=11, sg_poly=2, use_derivative=True, use_snv=True, standardize=True
+        use_sg=True,
+        sg_window=11,
+        sg_poly=2,
+        use_derivative=False,
+        use_snv=False,
+        standardize=False,
+        clip_range=(1e-6, 1.0),
     )
     preprocessor.fit(X_train_raw)
     X_train_proc = preprocessor.transform(X_train_raw)
     X_test_proc = preprocessor.transform(X_test_raw)
-    print(f"[3/7] Spectral Preprocessing completed: SG smoothing, 1st deriv, SNV, and standardization applied.")
+    print("[3/7] Spectral Preprocessing completed: Savitzky-Golay denoising (VI-safe reflectance) applied.")
 
-    # 4. Fit feature extractor (Vegetation Indices + PCA)
+    # 4. Fit feature extractor (Vegetation Indices + PCA) on preprocessed spectra
     n_pca = 10
     feature_extractor = HyperspectralFeatureExtractor(n_components=n_pca, random_state=random_state)
-    feature_extractor.fit(X_train_raw, y_class_train, wavelengths)
-    X_train_feats = feature_extractor.transform(X_train_raw, wavelengths)
-    X_test_feats = feature_extractor.transform(X_test_raw, wavelengths)
+    feature_extractor.fit(X_train_proc, y_class_train, wavelengths)
+    X_train_feats = feature_extractor.transform(X_train_proc, wavelengths)
+    X_test_feats = feature_extractor.transform(X_test_proc, wavelengths)
 
     feature_names = get_feature_names(n_pca)
     print(f"[4/7] Feature extraction completed: {X_train_feats.shape[1]} engineered features (VIs + PCA).")
@@ -114,12 +122,18 @@ def train_and_benchmark_models(
     test_df.to_csv(os.path.join(processed_dir, "test_features.csv"), index=False)
     print(f"      Saved processed train and test sets to {processed_dir}/")
 
-    # 5. Define candidate classification algorithms
+    # 5. Define candidate classification algorithms (wrap scale-sensitive models in StandardScaler Pipeline)
     classifiers = {
-        "Logistic Regression": LogisticRegression(max_iter=1000, random_state=random_state, C=1.0),
+        "Logistic Regression": Pipeline([
+            ("scaler", StandardScaler()),
+            ("clf", LogisticRegression(max_iter=1000, random_state=random_state, C=1.0)),
+        ]),
         "Decision Tree": DecisionTreeClassifier(max_depth=6, random_state=random_state),
         "Random Forest": RandomForestClassifier(n_estimators=100, max_depth=10, random_state=random_state),
-        "Support Vector Machine (RBF)": SVC(kernel="rbf", C=10.0, gamma="scale", probability=True, random_state=random_state),
+        "Support Vector Machine (RBF)": Pipeline([
+            ("scaler", StandardScaler()),
+            ("clf", SVC(kernel="rbf", C=10.0, gamma="scale", probability=True, random_state=random_state)),
+        ]),
         "HistGradientBoosting": HistGradientBoostingClassifier(max_iter=100, random_state=random_state),
     }
 
@@ -157,11 +171,18 @@ def train_and_benchmark_models(
     best_classifier = trained_classifiers[best_clf_name]
     print(f"\nChampion Classifier Selected: {best_clf_name} (Test Macro F1: {clf_summary_df.iloc[0]['Test_F1_Macro']:.4f})")
 
-    # 7. Train Disease Severity Regressors (for DSI % forecasting)
-    print("\n[6/7] Training Disease Severity & Progression Regressors (DSI %)...")
+    # 7. Train Disease Severity Regressors (for DSI % forecasting) with 5-fold CV
+    print("\n[6/7] Training Disease Severity & Progression Regressors (5-Fold CV + Holdout DSI %)...")
     regressors = {
         "Random Forest Regressor": RandomForestRegressor(n_estimators=100, max_depth=10, random_state=random_state),
         "HistGradientBoosting Regressor": HistGradientBoostingRegressor(max_iter=100, random_state=random_state),
+    }
+
+    reg_cv = KFold(n_splits=5, shuffle=True, random_state=random_state)
+    reg_scoring = {
+        "mae": "neg_mean_absolute_error",
+        "rmse": "neg_root_mean_squared_error",
+        "r2": "r2",
     }
 
     regressor_results = []
@@ -169,6 +190,7 @@ def train_and_benchmark_models(
 
     for name, reg in regressors.items():
         t0 = time.time()
+        cv_out = cross_validate(reg, X_train_feats, y_dsi_train, cv=reg_cv, scoring=reg_scoring)
         reg.fit(X_train_feats, y_dsi_train)
         fit_time = time.time() - t0
 
@@ -177,15 +199,27 @@ def train_and_benchmark_models(
         rmse = np.sqrt(mean_squared_error(y_dsi_test, y_dsi_pred))
         r2 = r2_score(y_dsi_test, y_dsi_pred)
 
+        cv_mae_scores = -cv_out["test_mae"]
+        cv_rmse_scores = -cv_out["test_rmse"]
+        cv_r2_scores = cv_out["test_r2"]
+
         trained_regressors[name] = reg
         regressor_results.append({
             "Model": name,
+            "CV_MAE_Mean": float(np.mean(cv_mae_scores)),
+            "CV_MAE_Std": float(np.std(cv_mae_scores)),
+            "CV_RMSE_Mean": float(np.mean(cv_rmse_scores)),
+            "CV_R2_Mean": float(np.mean(cv_r2_scores)),
+            "CV_R2_Std": float(np.std(cv_r2_scores)),
             "Test_MAE": float(mae),
             "Test_RMSE": float(rmse),
             "Test_R2": float(r2),
             "Train_Time_Sec": round(fit_time, 3),
         })
-        print(f"  -> {name:<30} | MAE: {mae:.2f}% | RMSE: {rmse:.2f}% | R2: {r2:.4f}")
+        print(
+            f"  -> {name:<30} | CV R2: {np.mean(cv_r2_scores):.4f} (+/- {np.std(cv_r2_scores):.4f}) | "
+            f"CV MAE: {np.mean(cv_mae_scores):.2f}% | Test MAE: {mae:.2f}% | RMSE: {rmse:.2f}% | R2: {r2:.4f}"
+        )
 
     reg_summary_df = pd.DataFrame(regressor_results).sort_values(by="Test_R2", ascending=False)
     best_reg_name = reg_summary_df.iloc[0]["Model"]
@@ -212,6 +246,15 @@ def train_and_benchmark_models(
         "n_samples_train": len(X_train_raw),
         "n_samples_test": len(X_test_raw),
         "n_features_engineered": X_train_feats.shape[1],
+        "preprocessor_config": {
+            "use_sg": preprocessor.use_sg,
+            "sg_window": preprocessor.sg_window,
+            "sg_poly": preprocessor.sg_poly,
+            "use_derivative": preprocessor.use_derivative,
+            "use_snv": preprocessor.use_snv,
+            "standardize": preprocessor.standardize,
+            "clip_range": list(preprocessor.clip_range) if preprocessor.clip_range is not None else None,
+        },
         "top_diagnostic_bands_nm": feature_extractor.top_band_wavelengths.tolist(),
         "classes": list(np.unique(y_class_train)),
         "all_classifiers_benchmark": classifier_results,

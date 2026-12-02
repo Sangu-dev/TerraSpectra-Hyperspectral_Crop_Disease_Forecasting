@@ -29,10 +29,19 @@ def savitzky_golay_smooth(
     Returns:
         Filtered spectral array of same shape.
     """
+    if spectra.ndim != 2:
+        raise ValueError(f"Expected 2D spectra array of shape [n_samples, n_bands], got {spectra.ndim}D.")
+    n_bands = spectra.shape[1]
     if window_length % 2 == 0:
         window_length += 1
     if window_length <= polyorder:
         window_length = polyorder + 2 if (polyorder + 2) % 2 != 0 else polyorder + 3
+    if window_length > n_bands:
+        window_length = n_bands if n_bands % 2 == 1 else n_bands - 1
+    if window_length <= polyorder:
+        raise ValueError(
+            f"Spectral band count ({n_bands}) must exceed SG polynomial order ({polyorder})."
+        )
 
     return savgol_filter(spectra, window_length=window_length, polyorder=polyorder, deriv=deriv, axis=1)
 
@@ -92,6 +101,7 @@ class SpectralPreprocessor:
         use_derivative: bool = True,
         use_snv: bool = True,
         standardize: bool = True,
+        clip_range: Optional[Tuple[float, float]] = None,
     ):
         """Initialize preprocessor configuration.
 
@@ -102,13 +112,18 @@ class SpectralPreprocessor:
             use_derivative: Whether to include 1st spectral derivative as additional features.
             use_snv: Whether to apply Standard Normal Variate transform.
             standardize: Whether to apply StandardScaler fitted on train data.
+            clip_range: Optional (min, max) tuple to bound transformed spectra (e.g. (1e-6, 1.0) for VI-safe smoothing).
         """
+        if clip_range is not None and (len(clip_range) != 2 or clip_range[0] > clip_range[1]):
+            raise ValueError("clip_range must be a (min, max) tuple with min <= max.")
+
         self.use_sg = use_sg
         self.sg_window = sg_window
         self.sg_poly = sg_poly
         self.use_derivative = use_derivative
         self.use_snv = use_snv
         self.standardize = standardize
+        self.clip_range = clip_range
 
         self.scaler: Optional[StandardScaler] = None
         self.is_fitted: bool = False
@@ -124,7 +139,7 @@ class SpectralPreprocessor:
 
     def _transform_spectral(self, X: np.ndarray) -> np.ndarray:
         """Internal spectral transformations without feature scaling."""
-        transformed = X.copy()
+        transformed = np.asarray(X, dtype=np.float64).copy()
 
         if self.use_sg:
             smoothed = savitzky_golay_smooth(
@@ -140,6 +155,9 @@ class SpectralPreprocessor:
                 X, window_length=self.sg_window, polyorder=self.sg_poly, deriv=1
             )
             transformed = np.hstack([transformed, deriv1])
+
+        if self.clip_range is not None:
+            transformed = np.clip(transformed, self.clip_range[0], self.clip_range[1])
 
         return transformed
 
