@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 from src.preprocessing import (
     SpectralPreprocessor,
+    multiplicative_scatter_correction,
     savitzky_golay_smooth,
     standard_normal_variate,
 )
@@ -55,4 +56,43 @@ def test_spectral_preprocessor_pipeline(dummy_spectra):
     transformed_test = preprocessor.transform(test_x)
     assert transformed_test.shape == (5, 151 * 2)
     assert not np.isnan(transformed_test).any()
+
+
+def test_spectral_preprocessor_denoising_vi_safe(dummy_spectra):
+    preprocessor = SpectralPreprocessor(
+        use_sg=True,
+        sg_window=11,
+        sg_poly=2,
+        use_derivative=False,
+        use_snv=False,
+        standardize=False,
+        clip_range=(1e-6, 1.0),
+    )
+    transformed = preprocessor.fit_transform(dummy_spectra)
+    assert preprocessor.is_fitted
+    assert transformed.shape == dummy_spectra.shape
+    assert np.all(transformed >= 1e-6)
+    assert np.all(transformed <= 1.0)
+    # Savitzky-Golay smoothing reduces high-frequency variance
+    assert np.var(transformed) < np.var(dummy_spectra)
+
+
+def test_spectral_preprocessor_unfitted_and_invalid_clip(dummy_spectra):
+    with pytest.raises(ValueError, match="clip_range"):
+        SpectralPreprocessor(clip_range=(1.0, 0.0))
+
+    unfitted = SpectralPreprocessor(standardize=True)
+    with pytest.raises(RuntimeError, match="must be fitted"):
+        unfitted.transform(dummy_spectra)
+
+
+def test_multiplicative_scatter_correction(dummy_spectra):
+    corrected, ref = multiplicative_scatter_correction(dummy_spectra)
+    assert corrected.shape == dummy_spectra.shape
+    assert ref.shape == (dummy_spectra.shape[1],)
+    assert not np.isnan(corrected).any()
+
+    flat_spectra = np.ones((3, 151)) * 0.5
+    with pytest.raises(ValueError, match="Zero slope"):
+        multiplicative_scatter_correction(flat_spectra, reference=ref)
 

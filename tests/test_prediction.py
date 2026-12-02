@@ -17,6 +17,7 @@ def engine():
 def test_inference_engine_initialization(engine):
     assert engine.classifier is not None
     assert engine.regressor is not None
+    assert engine.preprocessor is not None
     assert engine.feature_extractor is not None
     assert len(engine.wavelengths) == 151
     assert "Healthy" in engine.classes
@@ -35,6 +36,9 @@ def test_single_spectrum_prediction(engine):
     assert "confidence_score" in result
     assert "predicted_disease_severity_index" in result
     assert "pre_symptomatic_risk_level" in result
+    assert "uncertainty_flag" in result
+    assert "review_status" in result
+    assert "uncertainty_reason" in result
     assert "vegetation_indices" in result
 
     # Check value bounds
@@ -42,6 +46,8 @@ def test_single_spectrum_prediction(engine):
     assert 0.0 <= result["predicted_disease_severity_index"] <= 100.0
     assert result["pre_symptomatic_risk_level"] in ["Low", "Moderate", "High", "Critical"]
     assert result["predicted_condition"] in engine.classes
+    assert isinstance(result["uncertainty_flag"], bool)
+    assert result["review_status"] in ["Clear", "Manual Scouting Recommended"]
 
 
 def test_invalid_input_spectrum_raises_error(engine):
@@ -64,9 +70,86 @@ def test_batch_prediction(engine):
     batch_results = engine.predict_batch(df)
 
     assert len(batch_results) == 10
+    assert "validation_status" in batch_results.columns
+    assert (batch_results["validation_status"] == "VALID").all()
     assert "predicted_condition" in batch_results.columns
     assert "predicted_dsi" in batch_results.columns
     assert "predicted_risk_level" in batch_results.columns
+    assert "disease_stage" in batch_results.columns
+    assert "agronomic_recommendation" in batch_results.columns
+    assert "uncertainty_flag" in batch_results.columns
+    assert "review_status" in batch_results.columns
+    assert "uncertainty_reason" in batch_results.columns
+    for cls_name in engine.classes:
+        assert f"prob_{cls_name}" in batch_results.columns
+    assert batch_results["disease_stage"].notna().all()
+    assert batch_results["agronomic_recommendation"].notna().all()
+
+
+def test_single_vs_batch_parity_and_guardrails(engine):
+    df = pd.read_csv("dataset/raw/wheat_hyperspectral_signatures.csv").iloc[[0, 310, 620, 930]]
+    batch_results = engine.predict_batch(df)
+
+    for row_idx in range(len(df)):
+        spectrum = df.iloc[row_idx][engine.band_columns].values.astype(float)
+        single = engine.predict_single_spectrum(spectrum)
+        b_row = batch_results.iloc[row_idx]
+
+        assert single["predicted_condition"] == b_row["predicted_condition"]
+        assert single["confidence_score"] == b_row["confidence"]
+        assert single["predicted_disease_severity_index"] == b_row["predicted_dsi"]
+        assert single["pre_symptomatic_risk_level"] == b_row["predicted_risk_level"]
+        assert single["uncertainty_flag"] == bool(b_row["uncertainty_flag"])
+        assert single["review_status"] == b_row["review_status"]
+        for cls_name, prob_val in single["class_probabilities"].items():
+            assert prob_val == b_row[f"prob_{cls_name}"]
+
+
+def test_decision_guardrails_uncertainty_flags(engine):
+    clear = engine._apply_decision_guardrails("Healthy", 0.92, 2.5)
+    assert not clear["uncertainty_flag"]
+    assert clear["review_status"] == "Clear"
+    assert clear["uncertainty_reason"] == ""
+
+    low_conf = engine._apply_decision_guardrails("Stripe_Rust", 0.58, 18.0)
+    assert low_conf["uncertainty_flag"]
+    assert low_conf["review_status"] == "Manual Scouting Recommended"
+    assert "confidence" in low_conf["uncertainty_reason"].lower()
+
+    conflict = engine._apply_decision_guardrails("Healthy", 0.85, 16.5)
+    assert conflict["uncertainty_flag"]
+    assert conflict["review_status"] == "Manual Scouting Recommended"
+    assert "Healthy" in conflict["uncertainty_reason"]
+
+
+def test_batch_prediction_quarantines_corrupted_rows(engine):
+    df = pd.read_csv("dataset/raw/wheat_hyperspectral_signatures.csv").head(5).copy()
+    band_col = engine.band_columns[0]
+    df[band_col] = df[band_col].astype(object)
+    # Row 1: NaN, Row 2: out-of-range > 1.0, Row 3: non-numeric string
+    df.loc[df.index[1], band_col] = np.nan
+    df.loc[df.index[2], band_col] = 1.45
+    df.loc[df.index[3], band_col] = "bad_sensor"
+
+    batch_results = engine.predict_batch(df)
+    assert len(batch_results) == 5
+    assert list(batch_results["validation_status"]) == ["VALID", "QUARANTINED", "QUARANTINED", "QUARANTINED", "VALID"]
+    assert batch_results.loc[df.index[0], "predicted_condition"] in engine.classes
+    assert batch_results.loc[df.index[4], "predicted_condition"] in engine.classes
+    assert pd.isna(batch_results.loc[df.index[1], "predicted_dsi"])
+    assert "NaN" in batch_results.loc[df.index[1], "validation_error"]
+    assert "bounds" in batch_results.loc[df.index[2], "validation_error"]
+    assert "NaN" in batch_results.loc[df.index[3], "validation_error"]
+
+
+def test_batch_prediction_all_invalid_rows_quarantined(engine):
+    df = pd.read_csv("dataset/raw/wheat_hyperspectral_signatures.csv").head(2).copy()
+    df[engine.band_columns[0]] = -0.2
+    df.loc[df.index[1], engine.band_columns[1]] = np.inf
+
+    batch_results = engine.predict_batch(df)
+    assert (batch_results["validation_status"] == "QUARANTINED").all()
+    assert batch_results["predicted_dsi"].isna().all()
 
 
 def test_batch_prediction_missing_columns_raises_error(engine):
