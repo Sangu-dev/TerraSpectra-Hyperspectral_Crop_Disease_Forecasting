@@ -11,10 +11,15 @@ import numpy as np
 import pandas as pd
 
 from src.feature_extraction import HyperspectralFeatureExtractor, compute_vegetation_indices
+from src.preprocessing import SpectralPreprocessor
 
 
 class TerraSpectraInferenceEngine:
     """Production inference engine for hyperspectral crop disease diagnosis."""
+
+    LOW_CONFIDENCE_THRESHOLD = 0.65
+    HEALTHY_DSI_CONFLICT_THRESHOLD = 12.0
+    HEALTHY_DSI_CLAMP_THRESHOLD = 10.0
 
     def __init__(self, models_dir: str = "models"):
         """Initialize engine and load serialized model artifacts.
@@ -25,6 +30,7 @@ class TerraSpectraInferenceEngine:
         self.models_dir = models_dir
         self.classifier = None
         self.regressor = None
+        self.preprocessor: Optional[SpectralPreprocessor] = None
         self.feature_extractor: Optional[HyperspectralFeatureExtractor] = None
         self.wavelengths: Optional[np.ndarray] = None
         self.band_columns: Optional[List[str]] = None
@@ -32,14 +38,15 @@ class TerraSpectraInferenceEngine:
         self.load_artifacts()
 
     def load_artifacts(self) -> None:
-        """Load serialized models, feature transformers, and band configurations."""
+        """Load serialized models, preprocessor, feature transformers, and band configurations."""
         clf_path = os.path.join(self.models_dir, "best_disease_classifier.joblib")
         reg_path = os.path.join(self.models_dir, "severity_forecaster.joblib")
+        prep_path = os.path.join(self.models_dir, "spectral_preprocessor.joblib")
         feat_path = os.path.join(self.models_dir, "feature_extractor.joblib")
         wl_path = os.path.join(self.models_dir, "wavelengths.joblib")
         bands_path = os.path.join(self.models_dir, "band_columns.joblib")
 
-        for path in [clf_path, reg_path, feat_path, wl_path, bands_path]:
+        for path in [clf_path, reg_path, prep_path, feat_path, wl_path, bands_path]:
             if not os.path.exists(path):
                 raise FileNotFoundError(
                     f"Model artifact '{path}' not found. Please train models first using 'src/train.py'."
@@ -47,10 +54,17 @@ class TerraSpectraInferenceEngine:
 
         self.classifier = joblib.load(clf_path)
         self.regressor = joblib.load(reg_path)
+        self.preprocessor = joblib.load(prep_path)
         self.feature_extractor = joblib.load(feat_path)
         self.wavelengths = joblib.load(wl_path)
         self.band_columns = joblib.load(bands_path)
         self.classes = list(self.classifier.classes_)
+
+    def _preprocess_and_extract(self, spectra: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """Apply serialized spectral preprocessing followed by feature extraction."""
+        spectra_proc = self.preprocessor.transform(spectra) if self.preprocessor is not None else spectra
+        X_feats = self.feature_extractor.transform(spectra_proc, self.wavelengths)
+        return spectra_proc, X_feats
 
     def _determine_risk_level(self, dsi_percent: float) -> Tuple[str, str, str]:
         """Categorize DSI into 4-tier agricultural risk rating with actionable guidance.
@@ -83,6 +97,41 @@ class TerraSpectraInferenceEngine:
                 "Severe tissue breakdown and mesophyll collapse. Isolate affected plot; yield loss imminent.",
             )
 
+    def _apply_decision_guardrails(
+        self, pred_class: str, confidence: float, raw_dsi: float
+    ) -> Dict[str, Any]:
+        """Apply unified DSI bounds/Healthy clamping and uncertainty/conflict checks."""
+        clipped_dsi = float(np.clip(raw_dsi, 0.0, 100.0))
+        if pred_class == "Healthy" and clipped_dsi < self.HEALTHY_DSI_CLAMP_THRESHOLD:
+            predicted_dsi = max(0.0, clipped_dsi)
+        else:
+            predicted_dsi = clipped_dsi
+
+        risk_level, stage, recommendation = self._determine_risk_level(predicted_dsi)
+
+        reasons: List[str] = []
+        if confidence < self.LOW_CONFIDENCE_THRESHOLD:
+            reasons.append(
+                f"Low classification confidence ({confidence * 100:.1f}% < {self.LOW_CONFIDENCE_THRESHOLD * 100:.0f}%)"
+            )
+        if pred_class == "Healthy" and predicted_dsi > self.HEALTHY_DSI_CONFLICT_THRESHOLD:
+            reasons.append(
+                f"Classifier predicts Healthy while DSI regressor indicates {predicted_dsi:.2f}% (> {self.HEALTHY_DSI_CONFLICT_THRESHOLD:.0f}%)"
+            )
+
+        uncertainty_flag = len(reasons) > 0
+        review_status = "Manual Scouting Recommended" if uncertainty_flag else "Clear"
+
+        return {
+            "predicted_dsi": round(predicted_dsi, 2),
+            "risk_level": risk_level,
+            "disease_stage": stage,
+            "agronomic_recommendation": recommendation,
+            "uncertainty_flag": uncertainty_flag,
+            "review_status": review_status,
+            "uncertainty_reason": "; ".join(reasons),
+        }
+
     def predict_single_spectrum(self, spectrum: Union[np.ndarray, List[float]]) -> Dict[str, Any]:
         """Run complete inference on a single 151-band hyperspectral reflectance signature.
 
@@ -106,8 +155,8 @@ class TerraSpectraInferenceEngine:
         if np.any(spectrum_arr < 0.0) or np.any(spectrum_arr > 1.0):
             raise ValueError("Reflectance values must be bounded between 0.0 and 1.0.")
 
-        # 1. Feature extraction (VIs + PCA)
-        X_feats = self.feature_extractor.transform(spectrum_arr, self.wavelengths)
+        # 1. Preprocess spectra & extract features (VIs + PCA)
+        spectra_proc, X_feats = self._preprocess_and_extract(spectrum_arr)
 
         # 2. Disease Classification
         pred_class = self.classifier.predict(X_feats)[0]
@@ -116,35 +165,37 @@ class TerraSpectraInferenceEngine:
 
         prob_dict = {cls_name: round(float(prob), 4) for cls_name, prob in zip(self.classes, pred_probs)}
 
-        # 3. Severity Forecasting (DSI %)
-        raw_dsi = self.regressor.predict(X_feats)[0]
-        # Force healthy samples to near-zero severity if classified as Healthy
-        if pred_class == "Healthy" and raw_dsi < 10.0:
-            predicted_dsi = max(0.0, raw_dsi)
-        else:
-            predicted_dsi = float(np.clip(raw_dsi, 0.0, 100.0))
+        # 3. Severity Forecasting (DSI %) & Unified Decision Guardrails
+        raw_dsi = float(self.regressor.predict(X_feats)[0])
+        guardrail = self._apply_decision_guardrails(pred_class, confidence, raw_dsi)
 
-        risk_level, stage, recommendation = self._determine_risk_level(predicted_dsi)
-
-        # 4. Biophysical Vegetation Indices
-        vi_df = compute_vegetation_indices(spectrum_arr, self.wavelengths)
+        # 4. Biophysical Vegetation Indices (computed on matching preprocessed spectrum)
+        vi_df = compute_vegetation_indices(spectra_proc, self.wavelengths)
         vi_dict = {k: round(float(v[0]), 4) for k, v in vi_df.to_dict(orient="list").items()}
 
         return {
             "predicted_condition": pred_class,
             "confidence_score": round(confidence, 4),
             "class_probabilities": prob_dict,
-            "predicted_disease_severity_index": round(predicted_dsi, 2),
-            "pre_symptomatic_risk_level": risk_level,
-            "disease_stage": stage,
-            "agronomic_recommendation": recommendation,
+            "predicted_disease_severity_index": guardrail["predicted_dsi"],
+            "pre_symptomatic_risk_level": guardrail["risk_level"],
+            "disease_stage": guardrail["disease_stage"],
+            "agronomic_recommendation": guardrail["agronomic_recommendation"],
+            "uncertainty_flag": guardrail["uncertainty_flag"],
+            "review_status": guardrail["review_status"],
+            "uncertainty_reason": guardrail["uncertainty_reason"],
             "vegetation_indices": vi_dict,
             "wavelengths_nm": self.wavelengths.tolist(),
             "reflectance_values": spectrum_arr[0].tolist(),
         }
 
     def predict_batch(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Run batch inference on multiple samples from a dataframe."""
+        """Run resilient batch inference on multiple samples from a DataFrame.
+
+        Validates spectral rows individually, quarantining rows with non-numeric,
+        NaN, infinite, or out-of-bounds reflectance values instead of failing the
+        entire batch. Appends disease_stage and agronomic_recommendation for valid rows.
+        """
         if not isinstance(df, pd.DataFrame):
             raise TypeError("Expected input to be a pandas DataFrame.")
         if df.empty:
@@ -156,25 +207,62 @@ class TerraSpectraInferenceEngine:
                 f"Input dataframe is missing {len(missing_cols)} required band columns (e.g. {missing_cols[:3]})."
             )
 
-        spectra = df[self.band_columns].values.astype(np.float64)
+        numeric_bands = df[self.band_columns].apply(pd.to_numeric, errors="coerce")
+        spectra = numeric_bands.to_numpy(dtype=np.float64)
 
-        if np.isnan(spectra).any() or np.isinf(spectra).any():
-            raise ValueError("Input spectral bands contain NaN or infinite values.")
-        if np.any(spectra < 0.0) or np.any(spectra > 1.0):
-            raise ValueError("Reflectance values must be bounded between 0.0 and 1.0.")
+        non_finite_mask = ~np.isfinite(spectra).all(axis=1)
+        finite_only = np.where(np.isfinite(spectra), spectra, 0.5)
+        out_of_bounds_mask = ((finite_only < 0.0) | (finite_only > 1.0)).any(axis=1)
+        valid_mask = (~non_finite_mask) & (~out_of_bounds_mask)
 
-        X_feats = self.feature_extractor.transform(spectra, self.wavelengths)
-
-        preds = self.classifier.predict(X_feats)
-        probs = self.classifier.predict_proba(X_feats)
-        confidences = np.max(probs, axis=1)
-        dsi_preds = np.clip(self.regressor.predict(X_feats), 0.0, 100.0)
+        validation_errors: List[str] = []
+        for idx in range(len(df)):
+            reasons = []
+            if non_finite_mask[idx]:
+                reasons.append("Contains NaN, non-numeric, or infinite values")
+            if out_of_bounds_mask[idx]:
+                reasons.append("Reflectance outside physical bounds [0.0, 1.0]")
+            validation_errors.append("; ".join(reasons))
 
         results_df = df.copy()
-        results_df["predicted_condition"] = preds
-        results_df["confidence"] = np.round(confidences, 4)
-        results_df["predicted_dsi"] = np.round(dsi_preds, 2)
+        results_df["validation_status"] = np.where(valid_mask, "VALID", "QUARANTINED")
+        results_df["validation_error"] = validation_errors
+        results_df["predicted_condition"] = pd.Series([None] * len(df), index=df.index, dtype=object)
+        results_df["confidence"] = np.nan
+        for cls_name in self.classes:
+            results_df[f"prob_{cls_name}"] = np.nan
+        results_df["predicted_dsi"] = np.nan
+        results_df["predicted_risk_level"] = pd.Series([None] * len(df), index=df.index, dtype=object)
+        results_df["disease_stage"] = pd.Series([None] * len(df), index=df.index, dtype=object)
+        results_df["agronomic_recommendation"] = pd.Series([None] * len(df), index=df.index, dtype=object)
+        results_df["uncertainty_flag"] = pd.Series([pd.NA] * len(df), index=df.index, dtype="boolean")
+        results_df["review_status"] = pd.Series([None] * len(df), index=df.index, dtype=object)
+        results_df["uncertainty_reason"] = pd.Series([""] * len(df), index=df.index, dtype=object)
 
-        risk_levels = [self._determine_risk_level(dsi)[0] for dsi in dsi_preds]
-        results_df["predicted_risk_level"] = risk_levels
+        if np.any(valid_mask):
+            valid_spectra = spectra[valid_mask]
+            _, X_feats = self._preprocess_and_extract(valid_spectra)
+
+            preds = self.classifier.predict(X_feats)
+            probs = self.classifier.predict_proba(X_feats)
+            confidences = np.max(probs, axis=1)
+            raw_dsi_preds = self.regressor.predict(X_feats)
+
+            guardrails = [
+                self._apply_decision_guardrails(str(pred), float(conf), float(raw_dsi))
+                for pred, conf, raw_dsi in zip(preds, confidences, raw_dsi_preds)
+            ]
+
+            results_df.loc[valid_mask, "predicted_condition"] = preds
+            results_df.loc[valid_mask, "confidence"] = np.round(confidences, 4)
+            for cls_idx, cls_name in enumerate(self.classes):
+                results_df.loc[valid_mask, f"prob_{cls_name}"] = np.round(probs[:, cls_idx], 4)
+            results_df.loc[valid_mask, "predicted_dsi"] = [g["predicted_dsi"] for g in guardrails]
+            results_df.loc[valid_mask, "predicted_risk_level"] = [g["risk_level"] for g in guardrails]
+            results_df.loc[valid_mask, "disease_stage"] = [g["disease_stage"] for g in guardrails]
+            results_df.loc[valid_mask, "agronomic_recommendation"] = [g["agronomic_recommendation"] for g in guardrails]
+            results_df.loc[valid_mask, "uncertainty_flag"] = [g["uncertainty_flag"] for g in guardrails]
+            results_df.loc[valid_mask, "review_status"] = [g["review_status"] for g in guardrails]
+            results_df.loc[valid_mask, "uncertainty_reason"] = [g["uncertainty_reason"] for g in guardrails]
+
         return results_df
