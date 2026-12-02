@@ -9,9 +9,11 @@ A professional Streamlit web platform for precision agriculture:
 - Interactive spectral curves and benchmark visualization
 """
 
+import io
 import json
 import os
 import sys
+from typing import Optional, Tuple
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -20,7 +22,14 @@ import streamlit as st
 # Ensure root directory is in sys.path
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
+from scripts.generate_hyperspectral_dataset import (
+    generate_healthy_spectrum,
+    simulate_leaf_blight,
+    simulate_powdery_mildew,
+    simulate_stripe_rust,
+)
 from src.prediction import TerraSpectraInferenceEngine
+from src.preprocessing import savitzky_golay_smooth
 
 
 # Page configuration
@@ -106,16 +115,340 @@ def load_sample_dataset():
     return None
 
 
+@st.cache_data
+def compute_healthy_envelope(
+    raw_df: Optional[pd.DataFrame], band_cols: Tuple[str, ...]
+) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """Compute Healthy class mean and +/- 1 SD spectral envelope from benchmark data."""
+    if raw_df is None or raw_df.empty or "condition" not in raw_df.columns:
+        return None
+    if not all(col in raw_df.columns for col in band_cols):
+        return None
+
+    healthy_df = raw_df[raw_df["condition"] == "Healthy"]
+    if healthy_df.empty:
+        return None
+
+    spectra = healthy_df[list(band_cols)].to_numpy(dtype=np.float64)
+    return np.mean(spectra, axis=0), np.std(spectra, axis=0)
+
+
+def simulate_canopy_spectrum(
+    wavelengths: np.ndarray,
+    condition: str,
+    severity: float,
+    extra_noise_std: float = 0.0,
+    seed: int = 42,
+) -> np.ndarray:
+    """Generate a synthetic canopy spectrum using TerraSpectra radiative perturbation functions."""
+    rng = np.random.default_rng(seed)
+    spectrum = generate_healthy_spectrum(wavelengths, rng)
+
+    if condition == "Stripe_Rust":
+        spectrum = simulate_stripe_rust(spectrum, wavelengths, severity, rng)
+    elif condition == "Powdery_Mildew":
+        spectrum = simulate_powdery_mildew(spectrum, wavelengths, severity, rng)
+    elif condition == "Leaf_Blight":
+        spectrum = simulate_leaf_blight(spectrum, wavelengths, severity, rng)
+
+    if extra_noise_std > 0.0:
+        spectrum = spectrum + rng.normal(0.0, extra_noise_std, size=len(wavelengths))
+
+    return np.clip(spectrum, 0.0, 1.0).astype(np.float64)
+
+
+def parse_uploaded_single_spectrum(
+    file_bytes: bytes,
+    filename: str,
+    expected_bands: list[str],
+    expected_wavelengths: np.ndarray,
+) -> pd.DataFrame:
+    """Parse an uploaded single-spectrum CSV or JSON into a normalized DataFrame.
+
+    Returns a DataFrame containing `sample_label` and all `expected_bands` columns.
+    """
+    ext = os.path.splitext(filename.lower())[1]
+    n_expected = len(expected_bands)
+
+    if ext == ".csv":
+        try:
+            df = pd.read_csv(io.BytesIO(file_bytes))
+        except Exception as exc:
+            raise ValueError(f"Could not parse CSV file: {exc}") from exc
+
+        if df.empty:
+            raise ValueError("Uploaded CSV file is empty.")
+
+        # Case 1: Wide format containing band_<wl> columns
+        if all(col in df.columns for col in expected_bands):
+            out_df = df[expected_bands].apply(pd.to_numeric, errors="coerce")
+            if out_df.isna().any().any():
+                raise ValueError("Uploaded CSV contains non-numeric or missing values in spectral band columns.")
+            labels = (
+                df["sample_id"].astype(str).tolist()
+                if "sample_id" in df.columns
+                else [f"Row {i + 1}" for i in range(len(df))]
+            )
+            out_df.insert(0, "sample_label", labels)
+            return out_df
+
+        # Case 2: Tall 2-column format (wavelength, reflectance)
+        lower_map = {c.strip().lower(): c for c in df.columns}
+        if "wavelength" in lower_map and "reflectance" in lower_map:
+            wl_col = lower_map["wavelength"]
+            ref_col = lower_map["reflectance"]
+            tall = df[[wl_col, ref_col]].apply(pd.to_numeric, errors="coerce")
+            if tall.isna().any().any():
+                raise ValueError("Uploaded wavelength/reflectance CSV contains non-numeric or missing values.")
+            tall = tall.sort_values(wl_col)
+            if len(tall) != n_expected or not np.allclose(tall[wl_col].to_numpy(), expected_wavelengths, atol=1e-6):
+                raise ValueError(
+                    f"Tall CSV wavelengths must match the {n_expected} calibrated bands ({expected_wavelengths[0]}-{expected_wavelengths[-1]} nm)."
+                )
+            row_dict = {"sample_label": filename}
+            for col, val in zip(expected_bands, tall[ref_col].to_numpy(dtype=float)):
+                row_dict[col] = val
+            return pd.DataFrame([row_dict])
+
+        raise ValueError(
+            f"CSV must contain all {n_expected} band columns (e.g., '{expected_bands[0]}'..'{expected_bands[-1]}') "
+            "or 'wavelength' and 'reflectance' columns."
+        )
+
+    if ext == ".json":
+        try:
+            payload = json.loads(file_bytes.decode("utf-8"))
+        except Exception as exc:
+            raise ValueError(f"Could not parse JSON file: {exc}") from exc
+
+        records = []
+        # Case 1: Plain list of reflectance floats
+        if isinstance(payload, list) and payload and all(isinstance(v, (int, float)) for v in payload):
+            if len(payload) != n_expected:
+                raise ValueError(f"JSON reflectance array has {len(payload)} values; expected {n_expected}.")
+            row = {"sample_label": filename}
+            row.update({col: float(val) for col, val in zip(expected_bands, payload)})
+            records.append(row)
+        else:
+            items = payload if isinstance(payload, list) else [payload]
+            if not items or not all(isinstance(item, dict) for item in items):
+                raise ValueError("JSON must be an object, a list of objects, or a 151-element reflectance array.")
+            for idx, item in enumerate(items):
+                label = str(item.get("sample_id", f"{filename} [{idx + 1}]"))
+                if all(col in item for col in expected_bands):
+                    row = {"sample_label": label}
+                    try:
+                        row.update({col: float(item[col]) for col in expected_bands})
+                    except (TypeError, ValueError) as exc:
+                        raise ValueError("JSON band values must be numeric.") from exc
+                    records.append(row)
+                elif "reflectance_values" in item or "reflectance" in item:
+                    vals = item.get("reflectance_values", item.get("reflectance"))
+                    if not isinstance(vals, list) or len(vals) != n_expected:
+                        raise ValueError(f"JSON 'reflectance' list must contain {n_expected} numeric values.")
+                    row = {"sample_label": label}
+                    try:
+                        row.update({col: float(val) for col, val in zip(expected_bands, vals)})
+                    except (TypeError, ValueError) as exc:
+                        raise ValueError("JSON reflectance values must be numeric.") from exc
+                    records.append(row)
+                else:
+                    raise ValueError(
+                        f"JSON object must contain '{expected_bands[0]}'..'{expected_bands[-1]}' keys or a 'reflectance' / 'reflectance_values' array."
+                    )
+
+        return pd.DataFrame(records)
+
+    raise ValueError(f"Unsupported file type '{ext}'. Please upload a .csv or .json file.")
+
+
+def render_batch_results(results_df: pd.DataFrame, download_filename: str, key_prefix: str) -> None:
+    """Render quarantine diagnostics, field-level KPIs, triage charts, and CSV exports."""
+    valid_df = results_df[results_df["validation_status"] == "VALID"]
+    quarantined_df = results_df[results_df["validation_status"] == "QUARANTINED"]
+
+    total_rows = len(results_df)
+    valid_count = len(valid_df)
+    quarantined_count = len(quarantined_df)
+
+    if quarantined_count == 0:
+        st.success(f"Batch processing completed successfully across all **{valid_count}** records!")
+    elif valid_count > 0:
+        st.warning(
+            f"Processed **{valid_count} / {total_rows}** valid records. "
+            f"**{quarantined_count}** corrupted/out-of-bounds row(s) were quarantined."
+        )
+    else:
+        st.error(f"All **{total_rows}** rows failed spectral validation and were quarantined.")
+
+    if quarantined_count > 0:
+        with st.expander(f"⚠️ View Quarantined Rows ({quarantined_count})", expanded=True):
+            q_cols = [c for c in ["sample_id", "validation_status", "validation_error"] if c in quarantined_df.columns]
+            q_display = quarantined_df[q_cols].copy()
+            q_display.insert(0, "row_index", quarantined_df.index)
+            st.dataframe(q_display, use_container_width=True)
+
+            q_csv = quarantined_df.to_csv(index=True).encode("utf-8")
+            st.download_button(
+                label="📥 Download Quarantined Rows Report (CSV)",
+                data=q_csv,
+                file_name=f"quarantined_{download_filename}",
+                mime="text/csv",
+                key=f"{key_prefix}_quarantine_dl",
+            )
+
+    if valid_count > 0:
+        infected_count = int((valid_df["predicted_condition"] != "Healthy").sum())
+        infected_pct = (infected_count / valid_count) * 100.0
+        high_critical_count = int(valid_df["predicted_risk_level"].isin(["High", "Critical"]).sum())
+        moderate_count = int((valid_df["predicted_risk_level"] == "Moderate").sum())
+        mean_dsi = float(valid_df["predicted_dsi"].mean())
+        uncertain_count = (
+            int(valid_df["uncertainty_flag"].fillna(False).astype(bool).sum())
+            if "uncertainty_flag" in valid_df.columns
+            else 0
+        )
+
+        st.markdown("#### Field Triage Summary")
+        k1, k2, k3, k4, k5 = st.columns(5)
+        with k1:
+            st.metric("Valid Spectra", f"{valid_count} / {total_rows}")
+        with k2:
+            st.metric("Infected Plots", f"{infected_pct:.1f}%", delta=f"{infected_count} plots", delta_color="inverse")
+        with k3:
+            st.metric(
+                "High / Critical Alerts",
+                f"{high_critical_count}",
+                delta=f"{moderate_count} Moderate (early)",
+                delta_color="off",
+            )
+        with k4:
+            st.metric("Mean Forecasted DSI", f"{mean_dsi:.2f}%")
+        with k5:
+            st.metric(
+                "Manual Scouting Flags",
+                f"{uncertain_count}",
+                delta="Low conf / conflict" if uncertain_count > 0 else "All clear",
+                delta_color="inverse" if uncertain_count > 0 else "normal",
+            )
+
+        if uncertain_count > 0:
+            st.warning(
+                f"⚠️ **Manual Scouting Recommended:** **{uncertain_count}** valid plot(s) had top-class confidence < 65% "
+                "or a Healthy classification paired with DSI > 12%."
+            )
+
+        c_chart1, c_chart2, c_chart3 = st.columns(3)
+        with c_chart1:
+            st.markdown("**Disease Class Distribution**")
+            class_counts = valid_df["predicted_condition"].value_counts().rename_axis("Condition").to_frame("Count")
+            st.bar_chart(class_counts)
+        with c_chart2:
+            st.markdown("**Agronomic Risk Breakdown**")
+            risk_order = ["Low", "Moderate", "High", "Critical"]
+            risk_counts = (
+                valid_df["predicted_risk_level"]
+                .value_counts()
+                .reindex(risk_order, fill_value=0)
+                .rename_axis("Risk Level")
+                .to_frame("Count")
+            )
+            st.bar_chart(risk_counts)
+        with c_chart3:
+            st.markdown("**DSI Severity Distribution (%)**")
+            fig, ax = plt.subplots(figsize=(5, 3.2), dpi=160)
+            ax.hist(valid_df["predicted_dsi"].dropna(), bins=12, range=(0, 100), color="#1565c0", alpha=0.82, edgecolor="white")
+            ax.axvline(12, color="#f57f17", linestyle="--", linewidth=1.2, label="12% Mod")
+            ax.axvline(30, color="#d84315", linestyle="--", linewidth=1.2, label="30% High")
+            ax.axvline(60, color="#c62828", linestyle="--", linewidth=1.2, label="60% Crit")
+            ax.set_xlabel("Forecasted DSI (%)", fontsize=8)
+            ax.set_ylabel("Plots", fontsize=8)
+            ax.legend(fontsize=7, loc="upper right")
+            plt.tight_layout()
+            st.pyplot(fig)
+            plt.close(fig)
+
+    st.markdown("#### Detailed Batch Predictions")
+    prob_cols = sorted([c for c in results_df.columns if c.startswith("prob_")])
+    preferred_cols = [
+        "sample_id",
+        "condition",
+        "validation_status",
+        "predicted_condition",
+        "confidence",
+        "predicted_dsi",
+        "predicted_risk_level",
+        "review_status",
+        "uncertainty_reason",
+        *prob_cols,
+        "disease_stage",
+        "agronomic_recommendation",
+        "validation_error",
+    ]
+    display_cols = [c for c in preferred_cols if c in results_df.columns]
+
+    f_col1, f_col2 = st.columns([2, 1])
+    with f_col1:
+        risk_filter = st.multiselect(
+            "Filter Displayed Rows by Risk Level:",
+            options=["Low", "Moderate", "High", "Critical"],
+            default=["Low", "Moderate", "High", "Critical"],
+            key=f"{key_prefix}_risk_filter",
+        )
+    with f_col2:
+        only_flagged = st.checkbox(
+            "Only Manual Scouting / Uncertain Rows",
+            value=False,
+            key=f"{key_prefix}_only_uncertain",
+        )
+
+    filtered_view = results_df[
+        results_df["predicted_risk_level"].isin(risk_filter) | (results_df["validation_status"] == "QUARANTINED")
+    ]
+    if only_flagged and "uncertainty_flag" in filtered_view.columns:
+        filtered_view = filtered_view[filtered_view["uncertainty_flag"].fillna(False).astype(bool)]
+    st.dataframe(filtered_view[display_cols].head(100), use_container_width=True)
+
+    csv_data = results_df.to_csv(index=False).encode("utf-8")
+    st.download_button(
+        label="📥 Download Enriched Predictions (CSV)",
+        data=csv_data,
+        file_name=download_filename,
+        mime="text/csv",
+        key=f"{key_prefix}_full_dl",
+    )
+
+
+def render_offline_sidebar_brand() -> None:
+    """Render a self-contained offline SVG brand banner in the sidebar (zero external URLs)."""
+    st.sidebar.markdown(
+        """
+        <div style="background: linear-gradient(135deg, #1b5e20 0%, #2e7d32 60%, #00695c 100%);
+                    border-radius: 10px; padding: 14px 16px; margin-bottom: 12px; color: #ffffff;
+                    box-shadow: 0 2px 6px rgba(0,0,0,0.12);">
+            <svg viewBox="0 0 260 56" width="100%" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="TerraSpectra Logo">
+                <rect x="2" y="2" width="256" height="52" rx="8" fill="rgba(255,255,255,0.08)" stroke="rgba(255,255,255,0.22)" />
+                <path d="M16 42 Q40 39 58 34 T88 38 T118 14 T158 14 T192 22 T242 18"
+                      fill="none" stroke="#a5d6a7" stroke-width="2.6" stroke-linecap="round" />
+                <circle cx="118" cy="14" r="3.5" fill="#ffca28" />
+                <text x="18" y="24" fill="#ffffff" font-family="sans-serif" font-size="14" font-weight="700">TerraSpectra</text>
+                <text x="18" y="50" fill="#c8e6c9" font-family="sans-serif" font-size="9">VNIR 400–1000 nm | Offline Ready</text>
+            </svg>
+            <div style="font-size: 0.78rem; color: #e8f5e9; margin-top: 6px; text-align: center;">
+                TerraSpectra Agri-Remote Sensing
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
 def main():
     engine = load_inference_engine()
     raw_df = load_sample_dataset()
 
-    # Sidebar
-    st.sidebar.image(
-        "https://images.unsplash.com/photo-1574943320219-553eb213f72d?auto=format&fit=crop&w=400&q=80",
-        caption="TerraSpectra Agri-Remote Sensing",
-        use_container_width=True,
-    )
+    # Sidebar (air-gapped local SVG badge)
+    render_offline_sidebar_brand()
     st.sidebar.title("Navigation")
     menu = st.sidebar.radio(
         "Select Module:",
@@ -133,8 +466,6 @@ def main():
         """
         **Project Information**  
         • **Project:** TerraSpectra  
-        • **Role:** Data Associate L1 Intern  
-        • **Organization:** Infotact Solutions  
         • **Target Crop:** Winter Wheat (*Triticum aestivum*)  
         • **Bands:** 151 Bands (400–1000 nm)  
         • **Accuracy:** 95.42% | **$R^2$:** 0.9812  
@@ -154,173 +485,535 @@ def main():
     if menu == "🌾 Live Spectrum Diagnosis & Forecasting":
         st.subheader("Single Canopy Spectral Diagnosis")
         st.write(
-            "Select a pre-loaded field sample from the benchmark dataset or simulate spectral reflectance to run real-time inference."
+            "Select a pre-loaded field sample, simulate pathogen stress interactively, or upload a single-sample CSV/JSON spectrum to run real-time inference."
         )
 
-        if raw_df is not None:
-            col_sel1, col_sel2 = st.columns([1, 2])
-            with col_sel1:
-                class_filter = st.selectbox(
-                    "Filter Preset Samples by Class:",
-                    ["Healthy", "Stripe_Rust", "Powdery_Mildew", "Leaf_Blight"],
-                )
-            with col_sel2:
-                filtered_df = raw_df[raw_df["condition"] == class_filter]
-                sample_options = filtered_df["sample_id"].tolist()
-                selected_sample_id = st.selectbox("Select Sample ID:", sample_options)
+        healthy_envelope = (
+            compute_healthy_envelope(raw_df, tuple(engine.band_columns))
+            if engine.band_columns is not None
+            else None
+        )
 
-            sample_row = raw_df[raw_df["sample_id"] == selected_sample_id].iloc[0]
-            band_cols = [c for c in raw_df.columns if c.startswith("band_")]
-            spectrum = sample_row[band_cols].values.astype(float)
-            actual_cond = sample_row["condition"]
-            actual_dsi = sample_row["disease_severity_index"]
-            actual_dpi = sample_row.get("dpi", "N/A")
+        input_mode = st.radio(
+            "Spectrum Input Source:",
+            [
+                "📂 Preset Benchmark Sample",
+                "🧪 Interactive Disease Simulator",
+                "📤 Upload Single Spectrum (CSV / JSON)",
+            ],
+            horizontal=True,
+        )
 
-            # Run inference
-            result = engine.predict_single_spectrum(spectrum)
+        spectrum: Optional[np.ndarray] = None
+        plot_subtitle = ""
 
-            st.markdown("---")
-            # Metric cards banner
-            m1, m2, m3, m4 = st.columns(4)
-            with m1:
-                pred_cond = result["predicted_condition"]
-                st.metric("Predicted Condition", pred_cond.replace("_", " "))
-            with m2:
-                conf = result["confidence_score"] * 100.0
-                st.metric("Classification Confidence", f"{conf:.1f}%")
-            with m3:
-                dsi = result["predicted_disease_severity_index"]
-                st.metric("Forecasted DSI (%)", f"{dsi:.2f}%")
-            with m4:
-                risk = result["pre_symptomatic_risk_level"]
-                risk_class = f"risk-badge-{risk.lower()}"
-                st.markdown(f"**Risk Level:**<br><span class='{risk_class}'>{risk} Risk</span>", unsafe_allow_html=True)
+        if input_mode == "📂 Preset Benchmark Sample":
+            if raw_df is not None:
+                col_sel1, col_sel2 = st.columns([1, 2])
+                with col_sel1:
+                    class_filter = st.selectbox(
+                        "Filter Preset Samples by Class:",
+                        ["Healthy", "Stripe_Rust", "Powdery_Mildew", "Leaf_Blight"],
+                    )
+                with col_sel2:
+                    filtered_df = raw_df[raw_df["condition"] == class_filter]
+                    sample_options = filtered_df["sample_id"].tolist()
+                    selected_sample_id = st.selectbox("Select Sample ID:", sample_options)
 
-            # Diagnostic guidance alert
-            st.markdown("<br>", unsafe_allow_html=True)
-            if risk == "Low":
-                st.success(f"**Agronomic Assessment ({result['disease_stage']}):** {result['agronomic_recommendation']}")
-            elif risk == "Moderate":
-                st.warning(f"**Agronomic Assessment ({result['disease_stage']}):** {result['agronomic_recommendation']}")
+                sample_row = raw_df[raw_df["sample_id"] == selected_sample_id].iloc[0]
+                spectrum = sample_row[engine.band_columns].values.astype(float)
+                actual_cond = sample_row["condition"]
+                actual_dsi = sample_row["disease_severity_index"]
+                actual_dpi = sample_row.get("dpi", "N/A")
+                plot_subtitle = f"Sample: {selected_sample_id} | Actual: {actual_cond} (DSI: {actual_dsi}%, DPI: {actual_dpi})"
             else:
-                st.error(f"**Agronomic Assessment ({result['disease_stage']}):** {result['agronomic_recommendation']}")
+                st.warning("Benchmark dataset not found at `dataset/raw/wheat_hyperspectral_signatures.csv`.")
 
-            # Spectral Curve Plot & Biophysical Indicators
-            c_plot, c_vi = st.columns([1.5, 1])
-            with c_plot:
-                st.markdown("#### Hyperspectral Reflectance Profile")
-                fig, ax = plt.subplots(figsize=(8, 4.5), dpi=200)
-                wl = np.array(result["wavelengths_nm"])
-                ax.plot(wl, spectrum, color="#2e7d32", linewidth=2.5, label="Input Canopy Spectrum")
-
-                # Highlight bands
-                re_pos = result["vegetation_indices"]["red_edge_pos"]
-                ax.axvline(re_pos, color="#e65100", linestyle="--", linewidth=1.5, label=f"Red Edge (λre = {re_pos:.0f} nm)")
-                ax.axvspan(650, 680, color="#f44336", alpha=0.1, label="Chlorophyll Abs")
-                ax.axvspan(700, 750, color="#ff9800", alpha=0.1, label="Red Edge Slope")
-                ax.axvspan(940, 990, color="#00bcd4", alpha=0.1, label="Water Dip (970 nm)")
-
-                ax.set_title(
-                    f"Sample: {selected_sample_id} | Actual: {actual_cond} (DSI: {actual_dsi}%, DPI: {actual_dpi})",
-                    fontsize=10,
-                    fontweight="bold",
+        elif input_mode == "🧪 Interactive Disease Simulator":
+            s_col1, s_col2, s_col3, s_col4 = st.columns([1.2, 1.1, 1.4, 1.1])
+            with s_col1:
+                sim_condition = st.selectbox(
+                    "Simulated Condition:",
+                    ["Healthy", "Stripe_Rust", "Powdery_Mildew", "Leaf_Blight"],
+                    index=1,
                 )
-                ax.set_xlabel("Wavelength (nm)", fontsize=9, fontweight="bold")
-                ax.set_ylabel("Reflectance (0.0 - 1.0)", fontsize=9, fontweight="bold")
-                ax.set_ylim(0.0, 0.75)
-                ax.legend(loc="upper left", fontsize=8, framealpha=0.8)
-                plt.tight_layout()
-                st.pyplot(fig)
-                plt.close(fig)
+            with s_col2:
+                stress_param_mode = st.radio(
+                    "Parameterize By:",
+                    ["Severity (%)", "DPI (Days)"],
+                    horizontal=True,
+                )
+            with s_col3:
+                if sim_condition == "Healthy":
+                    sim_severity = 0.0
+                    sim_dpi = 0
+                    st.slider(
+                        "Simulated Severity (DSI %):",
+                        min_value=0.0,
+                        max_value=95.0,
+                        value=0.0,
+                        disabled=True,
+                    )
+                elif stress_param_mode == "Severity (%)":
+                    sim_dsi_pct = st.slider(
+                        "Simulated Severity (DSI %):",
+                        min_value=4.0,
+                        max_value=95.0,
+                        value=18.0,
+                        step=1.0,
+                    )
+                    sim_severity = sim_dsi_pct / 100.0
+                    sim_dpi = max(1, min(14, round((sim_severity / 0.85) * 14)))
+                else:
+                    sim_dpi = st.slider(
+                        "Days Post-Inoculation (DPI):",
+                        min_value=1,
+                        max_value=14,
+                        value=4,
+                        step=1,
+                    )
+                    sim_severity = float(np.clip((sim_dpi / 14.0) * 0.85, 0.04, 0.95))
+            with s_col4:
+                extra_noise = st.slider(
+                    "Extra Sensor Noise (σ):",
+                    min_value=0.0,
+                    max_value=0.030,
+                    value=0.0,
+                    step=0.002,
+                    format="%.3f",
+                )
+                sim_seed = int(
+                    st.number_input("Random Seed:", min_value=0, max_value=99999, value=42, step=1)
+                )
 
-            with c_vi:
-                st.markdown("#### Biophysical Vegetative Indices")
-                vis = result["vegetation_indices"]
-                vi_df = pd.DataFrame([
-                    {"Index": "NDVI (Vigor)", "Value": f"{vis['vi_ndvi']:.4f}", "Reference": "> 0.65 Healthy"},
-                    {"Index": "RENDVI (Red Edge)", "Value": f"{vis['vi_rendvi']:.4f}", "Reference": "Early Chlorophyll Stress"},
-                    {"Index": "PRI (Photochemical)", "Value": f"{vis['vi_pri']:.4f}", "Reference": "Photosynthetic Efficiency"},
-                    {"Index": "WI (Water Index)", "Value": f"{vis['vi_wi']:.4f}", "Reference": "Tissue Hydration"},
-                    {"Index": "ARI (Anthocyanin)", "Value": f"{vis['vi_ari']:.4f}", "Reference": "Secondary Defense"},
-                    {"Index": "Red Edge λre", "Value": f"{vis['red_edge_pos']:.1f} nm", "Reference": "715-720 nm (Blue shift in disease)"},
-                ])
-                st.table(vi_df)
+            spectrum = simulate_canopy_spectrum(
+                engine.wavelengths,
+                condition=sim_condition,
+                severity=sim_severity,
+                extra_noise_std=extra_noise,
+                seed=sim_seed,
+            )
+            plot_subtitle = (
+                f"Simulated: {sim_condition.replace('_', ' ')} | "
+                f"Target Severity: {sim_severity * 100:.1f}% (~DPI {sim_dpi}, Noise σ+: {extra_noise:.3f})"
+            )
 
-                st.markdown("#### Class Probabilities")
-                prob_data = pd.DataFrame(list(result["class_probabilities"].items()), columns=["Disease", "Probability"])
-                st.bar_chart(prob_data.set_index("Disease"))
-        else:
-            st.warning("Benchmark dataset not found at `dataset/raw/wheat_hyperspectral_signatures.csv`.")
+            sim_export = {"sample_id": f"SIM_{sim_condition.upper()}_{sim_seed}", "simulated_condition": sim_condition}
+            sim_export.update({col: round(float(val), 5) for col, val in zip(engine.band_columns, spectrum)})
+            sim_csv = pd.DataFrame([sim_export]).to_csv(index=False).encode("utf-8")
+            st.download_button(
+                label="📥 Download Simulated Spectrum (CSV)",
+                data=sim_csv,
+                file_name=f"simulated_{sim_condition.lower()}_spectrum.csv",
+                mime="text/csv",
+            )
+
+        else:  # Upload Single Spectrum (CSV / JSON)
+            with st.expander("Accepted CSV / JSON Spectrum Formats"):
+                st.markdown(
+                    """
+                    - **Wide CSV:** Contains `band_400`, `band_404`, ..., `band_1000` columns (1 or more rows).
+                    - **Tall CSV:** Contains `wavelength` and `reflectance` columns matching `400–1000 nm` at `4 nm` resolution (`151` rows).
+                    - **JSON:** Either a `151`-element float array, an object with `band_400`..`band_1000` keys, or an object with a `reflectance` / `reflectance_values` list.
+                    """
+                )
+
+            uploaded_single = st.file_uploader(
+                "Upload Single-Sample Spectrum (.csv or .json)",
+                type=["csv", "json"],
+                key="single_spectrum_uploader",
+            )
+            if uploaded_single is not None:
+                try:
+                    parsed_df = parse_uploaded_single_spectrum(
+                        uploaded_single.getvalue(),
+                        uploaded_single.name,
+                        engine.band_columns,
+                        engine.wavelengths,
+                    )
+                except ValueError as exc:
+                    st.error(f"Upload validation error: {exc}")
+                else:
+                    if len(parsed_df) > 1:
+                        selected_idx = st.selectbox(
+                            "Multiple spectra detected — select sample to inspect:",
+                            options=list(range(len(parsed_df))),
+                            format_func=lambda idx: parsed_df.iloc[idx]["sample_label"],
+                        )
+                    else:
+                        selected_idx = 0
+
+                    chosen_row = parsed_df.iloc[selected_idx]
+                    spectrum = chosen_row[engine.band_columns].to_numpy(dtype=np.float64)
+                    plot_subtitle = f"Uploaded Sample: {chosen_row['sample_label']}"
+            else:
+                st.info("Upload a `.csv` or `.json` spectrum file above to diagnose a custom canopy measurement.")
+
+        if spectrum is not None:
+            try:
+                result = engine.predict_single_spectrum(spectrum)
+            except ValueError as exc:
+                st.error(f"Spectrum validation error: {exc}")
+            else:
+                st.markdown("---")
+                # Metric cards banner
+                m1, m2, m3, m4 = st.columns(4)
+                with m1:
+                    pred_cond = result["predicted_condition"]
+                    st.metric("Predicted Condition", pred_cond.replace("_", " "))
+                with m2:
+                    conf = result["confidence_score"] * 100.0
+                    st.metric(
+                        "Classification Confidence",
+                        f"{conf:.1f}%",
+                        delta=result["review_status"],
+                        delta_color="inverse" if result["uncertainty_flag"] else "normal",
+                    )
+                with m3:
+                    dsi = result["predicted_disease_severity_index"]
+                    st.metric("Forecasted DSI (%)", f"{dsi:.2f}%")
+                with m4:
+                    risk = result["pre_symptomatic_risk_level"]
+                    risk_class = f"risk-badge-{risk.lower()}"
+                    st.markdown(f"**Risk Level:**<br><span class='{risk_class}'>{risk} Risk</span>", unsafe_allow_html=True)
+
+                # Diagnostic guidance & uncertainty alerts
+                st.markdown("<br>", unsafe_allow_html=True)
+                if result["uncertainty_flag"]:
+                    st.warning(
+                        f"⚠️ **{result['review_status']}:** {result['uncertainty_reason']}. "
+                        "Verify canopy conditions via manual field scouting before intervention."
+                    )
+
+                if risk == "Low":
+                    st.success(f"**Agronomic Assessment ({result['disease_stage']}):** {result['agronomic_recommendation']}")
+                elif risk == "Moderate":
+                    st.warning(f"**Agronomic Assessment ({result['disease_stage']}):** {result['agronomic_recommendation']}")
+                else:
+                    st.error(f"**Agronomic Assessment ({result['disease_stage']}):** {result['agronomic_recommendation']}")
+
+                # Spectral Curve Plot & Biophysical Indicators
+                c_plot, c_vi = st.columns([1.5, 1])
+                with c_plot:
+                    st.markdown("#### Hyperspectral Reflectance Profile")
+                    show_healthy_overlay = st.checkbox(
+                        "Overlay Healthy Baseline (Mean ± 1 SD)",
+                        value=True,
+                        disabled=healthy_envelope is None,
+                    )
+
+                    fig, ax = plt.subplots(figsize=(8, 4.5), dpi=200)
+                    wl = np.array(result["wavelengths_nm"])
+
+                    if show_healthy_overlay and healthy_envelope is not None:
+                        h_mean, h_std = healthy_envelope
+                        ax.plot(
+                            wl,
+                            h_mean,
+                            color="#2e7d32",
+                            linestyle="--",
+                            linewidth=1.6,
+                            label="Healthy Mean",
+                        )
+                        ax.fill_between(
+                            wl,
+                            np.clip(h_mean - h_std, 0.0, 1.0),
+                            np.clip(h_mean + h_std, 0.0, 1.0),
+                            color="#66bb6a",
+                            alpha=0.22,
+                            label="Healthy ±1 SD",
+                        )
+
+                    ax.plot(wl, spectrum, color="#0d47a1", linewidth=2.4, label="Input Canopy Spectrum")
+
+                    # Highlight bands
+                    re_pos = result["vegetation_indices"]["red_edge_pos"]
+                    ax.axvline(re_pos, color="#e65100", linestyle=":", linewidth=1.6, label=f"Red Edge (λre = {re_pos:.0f} nm)")
+                    ax.axvspan(650, 680, color="#f44336", alpha=0.08, label="Chlorophyll Abs")
+                    ax.axvspan(700, 750, color="#ff9800", alpha=0.08, label="Red Edge Slope")
+                    ax.axvspan(940, 990, color="#00bcd4", alpha=0.08, label="Water Dip (970 nm)")
+
+                    y_upper = min(1.05, max(0.75, float(np.max(spectrum)) + 0.08))
+                    ax.set_title(plot_subtitle, fontsize=10, fontweight="bold")
+                    ax.set_xlabel("Wavelength (nm)", fontsize=9, fontweight="bold")
+                    ax.set_ylabel("Reflectance (0.0 - 1.0)", fontsize=9, fontweight="bold")
+                    ax.set_ylim(0.0, y_upper)
+                    ax.legend(loc="upper left", fontsize=7.5, framealpha=0.88, ncol=2)
+                    plt.tight_layout()
+                    st.pyplot(fig)
+                    plt.close(fig)
+
+                with c_vi:
+                    st.markdown("#### Biophysical Vegetative Indices (All 9)")
+                    vis = result["vegetation_indices"]
+                    vi_df = pd.DataFrame([
+                        {"Index": "NDVI (Vigor)", "Value": f"{vis['vi_ndvi']:.4f}", "Reference": "> 0.65 Healthy"},
+                        {"Index": "RENDVI (Red Edge)", "Value": f"{vis['vi_rendvi']:.4f}", "Reference": "Early Chlorophyll Stress"},
+                        {"Index": "PRI (Photochemical)", "Value": f"{vis['vi_pri']:.4f}", "Reference": "Photosynthetic Efficiency"},
+                        {"Index": "WI (Water Index)", "Value": f"{vis['vi_wi']:.4f}", "Reference": "Tissue Hydration"},
+                        {"Index": "ARI (Anthocyanin)", "Value": f"{vis['vi_ari']:.4f}", "Reference": "Secondary Defense"},
+                        {"Index": "PSRI (Senescence)", "Value": f"{vis['vi_psri']:.4f}", "Reference": "Carotenoid / Chlorophyll"},
+                        {"Index": "MCARI (Chlorophyll Abs)", "Value": f"{vis['vi_mcari']:.4f}", "Reference": "Pigment Concentration"},
+                        {"Index": "Red Edge λre", "Value": f"{vis['red_edge_pos']:.1f} nm", "Reference": "715-720 nm (Blue shift in disease)"},
+                        {"Index": "Red Edge Amp (dR/dλ)", "Value": f"{vis['red_edge_amp']:.4f}", "Reference": "Peak Inflection Slope"},
+                    ])
+                    st.table(vi_df)
+
+                    st.markdown("#### Class Probabilities")
+                    prob_data = pd.DataFrame(list(result["class_probabilities"].items()), columns=["Disease", "Probability"])
+                    st.bar_chart(prob_data.set_index("Disease"))
 
     # -------------------------------------------------------------
     # MODULE 2: BATCH SPECTRAL ANALYSIS
     # -------------------------------------------------------------
     elif menu == "📊 Batch Spectral Analysis":
         st.subheader("Batch Hyperspectral CSV Processing")
-        st.write("Upload a CSV file containing continuous hyperspectral bands (`band_400`, `band_404`, ..., `band_1000`) for batch forecasting.")
+        st.write("Upload a CSV file containing continuous hyperspectral bands (`band_400`, `band_404`, ..., `band_1000`) for resilient batch forecasting and field triage.")
 
         uploaded_file = st.file_uploader("Upload Hyperspectral CSV File", type=["csv"])
         if uploaded_file is not None:
-            batch_df = pd.read_csv(uploaded_file)
-            st.write(f"Uploaded dataset contains **{len(batch_df)}** records.")
-            band_cols = [c for c in batch_df.columns if c.startswith("band_")]
-
-            if len(band_cols) != len(engine.wavelengths):
-                st.error(f"Uploaded file has {len(band_cols)} bands, expected {len(engine.wavelengths)} bands.")
+            try:
+                batch_df = pd.read_csv(uploaded_file)
+            except Exception as exc:
+                st.error(f"Could not parse uploaded CSV file: {exc}")
             else:
-                try:
-                    with st.spinner("Processing batch inference..."):
-                        results_df = engine.predict_batch(batch_df)
-                except (ValueError, TypeError) as exc:
-                    st.error(f"Batch validation error: {exc}")
-                else:
-                    st.success("Batch processing completed successfully!")
-                    display_cols = [c for c in ["sample_id", "condition", "predicted_condition", "confidence", "predicted_dsi", "predicted_risk_level"] if c in results_df.columns]
-                    st.dataframe(results_df[display_cols].head(50), use_container_width=True)
+                st.write(f"Uploaded dataset contains **{len(batch_df)}** records.")
+                missing_bands = [c for c in engine.band_columns if c not in batch_df.columns]
 
-                    csv_data = results_df.to_csv(index=False).encode("utf-8")
-                    st.download_button(
-                        label="📥 Download Enriched Predictions (CSV)",
-                        data=csv_data,
-                        file_name="terraspectra_batch_predictions.csv",
-                        mime="text/csv",
+                if batch_df.empty:
+                    st.error("Uploaded CSV contains no data rows.")
+                elif missing_bands:
+                    st.error(
+                        f"Uploaded file is missing {len(missing_bands)} required spectral band columns "
+                        f"(e.g., {', '.join(missing_bands[:5])})."
                     )
+                else:
+                    try:
+                        with st.spinner("Processing batch inference..."):
+                            results_df = engine.predict_batch(batch_df)
+                    except (ValueError, TypeError) as exc:
+                        st.error(f"Batch validation error: {exc}")
+                    else:
+                        render_batch_results(
+                            results_df,
+                            download_filename="terraspectra_batch_predictions.csv",
+                            key_prefix="uploaded_batch",
+                        )
         else:
             st.info("No file uploaded. You can test batch processing using a sample batch from the benchmark dataset:")
             if st.button("Process Benchmark Sample Batch (50 Samples)"):
                 test_csv = "dataset/raw/wheat_hyperspectral_signatures.csv"
                 if os.path.exists(test_csv):
                     sample_batch = pd.read_csv(test_csv).sample(50, random_state=42)
-                    results_df = engine.predict_batch(sample_batch)
-                    display_cols = ["sample_id", "condition", "predicted_condition", "confidence", "predicted_dsi", "predicted_risk_level"]
-                    st.dataframe(results_df[display_cols], use_container_width=True)
+                    st.session_state["demo_batch_results"] = engine.predict_batch(sample_batch)
                 else:
                     st.warning("Benchmark dataset not found at `dataset/raw/wheat_hyperspectral_signatures.csv`.")
+
+            if "demo_batch_results" in st.session_state:
+                render_batch_results(
+                    st.session_state["demo_batch_results"],
+                    download_filename="terraspectra_benchmark_50_predictions.csv",
+                    key_prefix="demo_batch",
+                )
 
     # -------------------------------------------------------------
     # MODULE 3: SPECTRAL SIGNATURE EXPLORER
     # -------------------------------------------------------------
     elif menu == "📈 Spectral Signature Explorer":
-        st.subheader("Phenotypic Spectral Signatures & Red Edge Dynamics")
+        st.subheader("Interactive Phenotypic Spectral Signatures & Red Edge Dynamics")
         st.write(
-            "Explore how plant-pathogen interactions alter reflectance across the Visible, Red Edge, and NIR spectrum."
+            "Interactively filter disease classes, severity risk stages, spectral derivatives, and VNIR wavelength windows."
         )
 
-        fig_mean = "reports/figures/mean_spectral_signatures.png"
-        fig_re = "reports/figures/red_edge_derivative_shift.png"
+        if raw_df is not None:
+            e_col1, e_col2 = st.columns([1.2, 1.2])
+            with e_col1:
+                grouping_mode = st.radio(
+                    "Exploration Mode:",
+                    ["Compare Disease Classes", "Track Severity Progression (by Risk Stage)"],
+                    horizontal=True,
+                )
+            with e_col2:
+                deriv_mode = st.selectbox(
+                    "Signal / Derivative Order:",
+                    [
+                        "Raw Reflectance",
+                        "SG Smoothed Reflectance (w=11, p=2)",
+                        "1st Spectral Derivative (dR/dλ)",
+                        "2nd Spectral Derivative (d²R/dλ²)",
+                    ],
+                )
 
-        c1, c2 = st.columns(2)
-        with c1:
-            if os.path.exists(fig_mean):
-                st.image(fig_mean, caption="Figure 1: Mean Hyperspectral Reflectance Signatures (±1 Std Dev)", use_container_width=True)
-            else:
-                st.warning("Figure not generated yet. Run 'src/evaluate.py' to generate figures.")
+            f_col1, f_col2, f_col3 = st.columns([1.4, 1.2, 1.2])
+            with f_col1:
+                if grouping_mode == "Compare Disease Classes":
+                    selected_classes = st.multiselect(
+                        "Disease Classes:",
+                        options=["Healthy", "Stripe_Rust", "Powdery_Mildew", "Leaf_Blight"],
+                        default=["Healthy", "Stripe_Rust", "Powdery_Mildew", "Leaf_Blight"],
+                    )
+                else:
+                    prog_class = st.selectbox(
+                        "Disease Class for Progression:",
+                        options=["Stripe_Rust", "Powdery_Mildew", "Leaf_Blight"],
+                    )
+            with f_col2:
+                selected_stages = st.multiselect(
+                    "Risk Stages:",
+                    options=["Low", "Moderate", "High", "Critical"],
+                    default=["Low", "Moderate", "High", "Critical"],
+                )
+            with f_col3:
+                spectral_window = st.selectbox(
+                    "Spectral Window:",
+                    [
+                        "Full VNIR (400–1000 nm)",
+                        "Visible Pigments (400–700 nm)",
+                        "Red Edge Transition (680–760 nm)",
+                        "Near-Infrared Plateau (750–900 nm)",
+                        "Water Absorption Band (900–1000 nm)",
+                    ],
+                )
 
-        with c2:
-            if os.path.exists(fig_re):
-                st.image(fig_re, caption="Figure 2: Red Edge First Derivative (Blue-shift Inflection Point)", use_container_width=True)
+            show_std_band = st.checkbox("Show ±1 SD Envelope", value=True)
+
+            window_bounds = {
+                "Full VNIR (400–1000 nm)": (400, 1000),
+                "Visible Pigments (400–700 nm)": (400, 700),
+                "Red Edge Transition (680–760 nm)": (680, 760),
+                "Near-Infrared Plateau (750–900 nm)": (750, 900),
+                "Water Absorption Band (900–1000 nm)": (900, 1000),
+            }[spectral_window]
+
+            wl = engine.wavelengths
+            band_cols = engine.band_columns
+            win_mask = (wl >= window_bounds[0]) & (wl <= window_bounds[1])
+            wl_win = wl[win_mask]
+
+            def _transform_curves(spectra_2d: np.ndarray) -> np.ndarray:
+                if deriv_mode == "SG Smoothed Reflectance (w=11, p=2)":
+                    return savitzky_golay_smooth(spectra_2d, window_length=11, polyorder=2, deriv=0)
+                if deriv_mode == "1st Spectral Derivative (dR/dλ)":
+                    return savitzky_golay_smooth(spectra_2d, window_length=11, polyorder=2, deriv=1)
+                if deriv_mode == "2nd Spectral Derivative (d²R/dλ²)":
+                    return savitzky_golay_smooth(spectra_2d, window_length=11, polyorder=2, deriv=2)
+                return spectra_2d
+
+            fig, ax = plt.subplots(figsize=(10, 4.8), dpi=200)
+            plotted_any = False
+
+            if grouping_mode == "Compare Disease Classes":
+                class_colors = {
+                    "Healthy": "#2e7d32",
+                    "Stripe_Rust": "#f57f17",
+                    "Powdery_Mildew": "#7b1fa2",
+                    "Leaf_Blight": "#c62828",
+                }
+                for cond in selected_classes:
+                    sub = raw_df[
+                        (raw_df["condition"] == cond)
+                        & (raw_df["pre_symptomatic_risk"].isin(selected_stages))
+                    ]
+                    if sub.empty:
+                        continue
+                    proc = _transform_curves(sub[band_cols].to_numpy(dtype=np.float64))[:, win_mask]
+                    mean_c = np.mean(proc, axis=0)
+                    std_c = np.std(proc, axis=0)
+                    color = class_colors.get(cond, "#333333")
+                    label = f"{cond.replace('_', ' ')} (n={len(sub)})"
+                    if "1st Spectral Derivative" in deriv_mode and (wl_win[0] <= 740 and wl_win[-1] >= 690):
+                        peak_wl = wl_win[int(np.argmax(mean_c))]
+                        label = f"{label} | Peak: {peak_wl} nm"
+                        ax.scatter([peak_wl], [np.max(mean_c)], color=color, s=45, zorder=5)
+                    ax.plot(wl_win, mean_c, color=color, linewidth=2.2, label=label)
+                    if show_std_band:
+                        ax.fill_between(wl_win, mean_c - std_c, mean_c + std_c, color=color, alpha=0.14)
+                    plotted_any = True
             else:
-                st.warning("Figure not generated yet. Run 'src/evaluate.py' to generate figures.")
+                stage_colors = {
+                    "Low": "#43a047",
+                    "Moderate": "#f57f17",
+                    "High": "#e65100",
+                    "Critical": "#b71c1c",
+                }
+                # Reference healthy baseline curve
+                healthy_sub = raw_df[raw_df["condition"] == "Healthy"]
+                if not healthy_sub.empty:
+                    h_proc = _transform_curves(healthy_sub[band_cols].to_numpy(dtype=np.float64))[:, win_mask]
+                    ax.plot(
+                        wl_win,
+                        np.mean(h_proc, axis=0),
+                        color="#1b5e20",
+                        linestyle="--",
+                        linewidth=1.8,
+                        label=f"Healthy Baseline (n={len(healthy_sub)})",
+                    )
+                    plotted_any = True
+
+                for stage in selected_stages:
+                    sub = raw_df[
+                        (raw_df["condition"] == prog_class)
+                        & (raw_df["pre_symptomatic_risk"] == stage)
+                    ]
+                    if sub.empty:
+                        continue
+                    proc = _transform_curves(sub[band_cols].to_numpy(dtype=np.float64))[:, win_mask]
+                    mean_c = np.mean(proc, axis=0)
+                    std_c = np.std(proc, axis=0)
+                    color = stage_colors.get(stage, "#333333")
+                    label = f"{prog_class.replace('_', ' ')} — {stage} (n={len(sub)})"
+                    if "1st Spectral Derivative" in deriv_mode and (wl_win[0] <= 740 and wl_win[-1] >= 690):
+                        peak_wl = wl_win[int(np.argmax(mean_c))]
+                        label = f"{label} | Peak: {peak_wl} nm"
+                        ax.scatter([peak_wl], [np.max(mean_c)], color=color, s=45, zorder=5)
+                    ax.plot(wl_win, mean_c, color=color, linewidth=2.2, label=label)
+                    if show_std_band:
+                        ax.fill_between(wl_win, mean_c - std_c, mean_c + std_c, color=color, alpha=0.12)
+                    plotted_any = True
+
+            if plotted_any:
+                for z_lo, z_hi, z_color, z_label in [
+                    (400, 500, "#2196f3", "Blue Chl"),
+                    (650, 680, "#f44336", "Red Chl"),
+                    (700, 740, "#ff9800", "Red Edge"),
+                    (940, 990, "#00bcd4", "Water 970 nm"),
+                ]:
+                    if window_bounds[0] <= z_hi and window_bounds[1] >= z_lo:
+                        ax.axvspan(max(z_lo, window_bounds[0]), min(z_hi, window_bounds[1]), color=z_color, alpha=0.07)
+
+                y_label_map = {
+                    "Raw Reflectance": "Reflectance (0.0 - 1.0)",
+                    "SG Smoothed Reflectance (w=11, p=2)": "Smoothed Reflectance (0.0 - 1.0)",
+                    "1st Spectral Derivative (dR/dλ)": "First Derivative (dR/dλ)",
+                    "2nd Spectral Derivative (d²R/dλ²)": "Second Derivative (d²R/dλ²)",
+                }
+                ax.set_title(f"{deriv_mode} — {spectral_window}", fontsize=11, fontweight="bold")
+                ax.set_xlabel("Wavelength (nm)", fontsize=10, fontweight="bold")
+                ax.set_ylabel(y_label_map[deriv_mode], fontsize=10, fontweight="bold")
+                ax.set_xlim(window_bounds[0], window_bounds[1])
+                ax.legend(loc="best", fontsize=8, framealpha=0.9)
+                plt.tight_layout()
+                st.pyplot(fig)
+            else:
+                st.info("No samples match the current Class / Risk Stage filter selection.")
+            plt.close(fig)
+        else:
+            st.warning("Benchmark dataset not found at `dataset/raw/wheat_hyperspectral_signatures.csv`.")
+
+        with st.expander("Reference Static Diagnostic Figures (Generated by src/evaluate.py)"):
+            fig_mean = "reports/figures/mean_spectral_signatures.png"
+            fig_re = "reports/figures/red_edge_derivative_shift.png"
+            c1, c2 = st.columns(2)
+            with c1:
+                if os.path.exists(fig_mean):
+                    st.image(fig_mean, caption="Figure 1: Mean Hyperspectral Reflectance Signatures (±1 Std Dev)", use_container_width=True)
+                else:
+                    st.warning("Figure not generated yet. Run 'src/evaluate.py' to generate figures.")
+            with c2:
+                if os.path.exists(fig_re):
+                    st.image(fig_re, caption="Figure 2: Red Edge First Derivative (Blue-shift Inflection Point)", use_container_width=True)
+                else:
+                    st.warning("Figure not generated yet. Run 'src/evaluate.py' to generate figures.")
 
         st.markdown(
             """
