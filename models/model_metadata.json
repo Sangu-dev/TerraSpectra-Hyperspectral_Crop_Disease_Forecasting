@@ -1,6 +1,6 @@
 {
   "project": "TerraSpectra",
-  "training_timestamp": "2026-12-02 23:16:58",
+  "training_timestamp": "2026-12-03 22:55:29",
   "champion_classifier": "Logistic Regression",
   "champion_classifier_metrics": {
     "Model": "Logistic Regression",
@@ -8,7 +8,7 @@
     "CV_F1_Std": 0.011323076369822377,
     "Test_Accuracy": 0.975,
     "Test_F1_Macro": 0.9751872952570859,
-    "Train_Time_Sec": 0.165
+    "Train_Time_Sec": 0.338
   },
   "champion_regressor": "HistGradientBoosting Regressor",
   "champion_regressor_metrics": {
@@ -21,7 +21,7 @@
     "Test_MAE": 2.0662979180094188,
     "Test_RMSE": 2.834262319858059,
     "Test_R2": 0.9896870916861739,
-    "Train_Time_Sec": 1.71
+    "Train_Time_Sec": 2.234
   },
   "n_samples_train": 960,
   "n_samples_test": 240,
@@ -63,7 +63,7 @@
       "CV_F1_Std": 0.011323076369822377,
       "Test_Accuracy": 0.975,
       "Test_F1_Macro": 0.9751872952570859,
-      "Train_Time_Sec": 0.165
+      "Train_Time_Sec": 0.338
     },
     {
       "Model": "Decision Tree",
@@ -71,7 +71,7 @@
       "CV_F1_Std": 0.010353943487677196,
       "Test_Accuracy": 0.8875,
       "Test_F1_Macro": 0.8885808870221581,
-      "Train_Time_Sec": 0.064
+      "Train_Time_Sec": 0.112
     },
     {
       "Model": "Random Forest",
@@ -79,7 +79,7 @@
       "CV_F1_Std": 0.019889752635237318,
       "Test_Accuracy": 0.95,
       "Test_F1_Macro": 0.9506600979803947,
-      "Train_Time_Sec": 1.861
+      "Train_Time_Sec": 5.081
     },
     {
       "Model": "Support Vector Machine (RBF)",
@@ -87,7 +87,7 @@
       "CV_F1_Std": 0.01372997369736256,
       "Test_Accuracy": 0.9666666666666667,
       "Test_F1_Macro": 0.9669485006518905,
-      "Train_Time_Sec": 0.55
+      "Train_Time_Sec": 1.117
     },
     {
       "Model": "HistGradientBoosting",
@@ -95,7 +95,7 @@
       "CV_F1_Std": 0.011461418475100247,
       "Test_Accuracy": 0.9666666666666667,
       "Test_F1_Macro": 0.9666898987241729,
-      "Train_Time_Sec": 4.766
+      "Train_Time_Sec": 40.394
     }
   ],
   "all_regressors_benchmark": [
@@ -109,7 +109,7 @@
       "Test_MAE": 2.35050930075373,
       "Test_RMSE": 3.4121874461261945,
       "Test_R2": 0.9850525595405984,
-      "Train_Time_Sec": 3.316
+      "Train_Time_Sec": 3.834
     },
     {
       "Model": "HistGradientBoosting Regressor",
@@ -121,7 +121,7 @@
       "Test_MAE": 2.0662979180094188,
       "Test_RMSE": 2.834262319858059,
       "Test_R2": 0.9896870916861739,
-      "Train_Time_Sec": 1.71
+      "Train_Time_Sec": 2.234
     }
   ]
 }

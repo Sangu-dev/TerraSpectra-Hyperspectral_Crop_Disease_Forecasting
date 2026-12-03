@@ -48,5 +48,199 @@
     "mae": 2.0662979180094188,
     "rmse": 2.834262319858059,
     "r2": 0.9896870916861739
-  }
+  },
+  "permutation_importance_classifier": [
+    {
+      "feature": "pca_component_1",
+      "importance_mean": 0.16688,
+      "importance_std": 0.01515
+    },
+    {
+      "feature": "vi_mcari",
+      "importance_mean": 0.12135,
+      "importance_std": 0.01921
+    },
+    {
+      "feature": "vi_ndvi",
+      "importance_mean": 0.11906,
+      "importance_std": 0.01708
+    },
+    {
+      "feature": "pca_component_2",
+      "importance_mean": 0.1111,
+      "importance_std": 0.01637
+    },
+    {
+      "feature": "vi_wi",
+      "importance_mean": 0.06939,
+      "importance_std": 0.0114
+    },
+    {
+      "feature": "pca_component_3",
+      "importance_mean": 0.05448,
+      "importance_std": 0.01585
+    },
+    {
+      "feature": "pca_component_5",
+      "importance_mean": 0.05316,
+      "importance_std": 0.01066
+    },
+    {
+      "feature": "vi_psri",
+      "importance_mean": 0.04701,
+      "importance_std": 0.01148
+    },
+    {
+      "feature": "pca_component_4",
+      "importance_mean": 0.04544,
+      "importance_std": 0.01424
+    },
+    {
+      "feature": "pca_component_6",
+      "importance_mean": 0.04387,
+      "importance_std": 0.00623
+    },
+    {
+      "feature": "vi_ari",
+      "importance_mean": 0.02864,
+      "importance_std": 0.01143
+    },
+    {
+      "feature": "vi_rendvi",
+      "importance_mean": 0.02567,
+      "importance_std": 0.00777
+    },
+    {
+      "feature": "red_edge_amp",
+      "importance_mean": 0.01189,
+      "importance_std": 0.00854
+    },
+    {
+      "feature": "red_edge_pos",
+      "importance_mean": 0.00922,
+      "importance_std": 0.0059
+    },
+    {
+      "feature": "vi_pri",
+      "importance_mean": 0.00167,
+      "importance_std": 0.00253
+    },
+    {
+      "feature": "pca_component_10",
+      "importance_mean": 0.00056,
+      "importance_std": 0.00206
+    },
+    {
+      "feature": "pca_component_8",
+      "importance_mean": 0.0,
+      "importance_std": 0.0
+    },
+    {
+      "feature": "pca_component_7",
+      "importance_mean": -0.00055,
+      "importance_std": 0.0014
+    },
+    {
+      "feature": "pca_component_9",
+      "importance_mean": -0.00161,
+      "importance_std": 0.00252
+    }
+  ],
+  "permutation_importance_regressor": [
+    {
+      "feature": "vi_ndvi",
+      "importance_mean": 25.7641,
+      "importance_std": 0.63488
+    },
+    {
+      "feature": "pca_component_2",
+      "importance_mean": 2.6784,
+      "importance_std": 0.1629
+    },
+    {
+      "feature": "pca_component_3",
+      "importance_mean": 0.76144,
+      "importance_std": 0.06151
+    },
+    {
+      "feature": "vi_psri",
+      "importance_mean": 0.30215,
+      "importance_std": 0.03756
+    },
+    {
+      "feature": "pca_component_1",
+      "importance_mean": 0.27856,
+      "importance_std": 0.02479
+    },
+    {
+      "feature": "pca_component_4",
+      "importance_mean": 0.22185,
+      "importance_std": 0.05436
+    },
+    {
+      "feature": "vi_mcari",
+      "importance_mean": 0.15379,
+      "importance_std": 0.03867
+    },
+    {
+      "feature": "pca_component_5",
+      "importance_mean": 0.10148,
+      "importance_std": 0.02064
+    },
+    {
+      "feature": "vi_ari",
+      "importance_mean": 0.10118,
+      "importance_std": 0.01701
+    },
+    {
+      "feature": "pca_component_10",
+      "importance_mean": 0.05719,
+      "importance_std": 0.01909
+    },
+    {
+      "feature": "pca_component_8",
+      "importance_mean": 0.05104,
+      "importance_std": 0.01776
+    },
+    {
+      "feature": "red_edge_amp",
+      "importance_mean": 0.0349,
+      "importance_std": 0.01528
+    },
+    {
+      "feature": "vi_pri",
+      "importance_mean": 0.0285,
+      "importance_std": 0.00983
+    },
+    {
+      "feature": "vi_rendvi",
+      "importance_mean": 0.01459,
+      "importance_std": 0.01975
+    },
+    {
+      "feature": "pca_component_9",
+      "importance_mean": 0.01174,
+      "importance_std": 0.02861
+    },
+    {
+      "feature": "pca_component_6",
+      "importance_mean": 0.00539,
+      "importance_std": 0.00847
+    },
+    {
+      "feature": "pca_component_7",
+      "importance_mean": 0.00348,
+      "importance_std": 0.01276
+    },
+    {
+      "feature": "red_edge_pos",
+      "importance_mean": 0.00189,
+      "importance_std": 0.00428
+    },
+    {
+      "feature": "vi_wi",
+      "importance_mean": -0.00502,
+      "importance_std": 0.0105
+    }
+  ]
 }
