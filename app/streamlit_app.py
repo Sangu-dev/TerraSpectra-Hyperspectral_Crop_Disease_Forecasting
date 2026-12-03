@@ -763,6 +763,85 @@ def main():
                     prob_data = pd.DataFrame(list(result["class_probabilities"].items()), columns=["Disease", "Probability"])
                     st.bar_chart(prob_data.set_index("Disease"))
 
+                # Spectral Explainability & Band Attribution Panel
+                expl = result.get("explanation")
+                if expl:
+                    st.markdown("---")
+                    st.markdown("#### 🔍 Spectral Explainability & Band Attribution")
+                    st.info(expl["biophysical_summary"])
+
+                    ex_col1, ex_col2 = st.columns([1.3, 1.0])
+                    with ex_col1:
+                        res_data = expl["spectral_residual"]
+                        if res_data.get("available"):
+                            z_arr = np.array(res_data["z_score"], dtype=float)
+                            res_wl = np.array(res_data["wavelengths_nm"], dtype=float)
+                            fig_res, ax_res = plt.subplots(figsize=(8, 4.0), dpi=180)
+                            ax_res.axhspan(-2.0, 2.0, color="#c8e6c9", alpha=0.35, label="Healthy ±2 SD Zone")
+                            ax_res.axhline(0.0, color="#2e7d32", linestyle="--", linewidth=1.1)
+                            ax_res.plot(res_wl, z_arr, color="#1565c0", linewidth=2.0, label="Sample Residual Z-Score")
+                            ax_res.fill_between(res_wl, 0.0, z_arr, where=(z_arr >= 0), color="#ef5350", alpha=0.18)
+                            ax_res.fill_between(res_wl, 0.0, z_arr, where=(z_arr < 0), color="#42a5f5", alpha=0.18)
+
+                            diag_bands = expl.get("diagnostic_bands", [])
+                            if diag_bands:
+                                d_wls = [b["wavelength_nm"] for b in diag_bands]
+                                d_zs = [b["z_score"] for b in diag_bands]
+                                ax_res.scatter(d_wls, d_zs, color="#e65100", s=45, zorder=5, label="Top Diagnostic Bands")
+
+                            ax_res.set_title("Spectral Residual vs. Healthy Baseline: (Sample - Mean) / SD", fontsize=9.5, fontweight="bold")
+                            ax_res.set_xlabel("Wavelength (nm)", fontsize=9, fontweight="bold")
+                            ax_res.set_ylabel("Standardized Residual (z)", fontsize=9, fontweight="bold")
+                            ax_res.set_xlim(res_wl[0], res_wl[-1])
+                            ax_res.legend(loc="best", fontsize=8, framealpha=0.88)
+                            plt.tight_layout()
+                            st.pyplot(fig_res)
+                            plt.close(fig_res)
+                        else:
+                            st.caption("Healthy baseline statistics unavailable in serialized extractor; retrain via `src/train.py`.")
+
+                        if expl.get("diagnostic_bands"):
+                            st.markdown("**Top Diagnostic Wavelengths (Sample Readings)**")
+                            diag_df = pd.DataFrame(expl["diagnostic_bands"]).rename(
+                                columns={
+                                    "wavelength_nm": "Wavelength (nm)",
+                                    "reflectance": "Reflectance",
+                                    "z_score": "Z-Score vs Healthy",
+                                }
+                            )
+                            st.dataframe(diag_df, use_container_width=True, hide_index=True)
+
+                    with ex_col2:
+                        top_feats = expl.get("top_features", [])
+                        if top_feats:
+                            st.markdown("**Local Feature Attribution (ΔP vs. Healthy Baseline)**")
+                            rev_feats = list(reversed(top_feats))
+                            f_names = [f["feature"] for f in rev_feats]
+                            f_impacts = [f["prob_impact"] for f in rev_feats]
+                            f_colors = ["#2e7d32" if v >= 0 else "#c62828" for v in f_impacts]
+
+                            fig_attr, ax_attr = plt.subplots(figsize=(6.2, 4.0), dpi=180)
+                            ax_attr.barh(f_names, f_impacts, color=f_colors, alpha=0.88)
+                            ax_attr.axvline(0.0, color="#455a64", linestyle="--", linewidth=1.0)
+                            ax_attr.set_title(f"Drivers of '{result['predicted_condition'].replace('_', ' ')}' Probability", fontsize=9.5, fontweight="bold")
+                            ax_attr.set_xlabel("Probability Contribution (ΔP)", fontsize=9, fontweight="bold")
+                            plt.tight_layout()
+                            st.pyplot(fig_attr)
+                            plt.close(fig_attr)
+
+                        regions = res_data.get("regions", []) if res_data.get("available") else []
+                        if regions:
+                            st.markdown("**Biophysical Region Anomalies**")
+                            reg_df = pd.DataFrame(regions).rename(
+                                columns={
+                                    "region": "Spectral Region",
+                                    "mean_delta": "Mean ΔR",
+                                    "mean_z_score": "Mean Z",
+                                    "max_abs_z": "Max |Z|",
+                                }
+                            )
+                            st.dataframe(reg_df, use_container_width=True, hide_index=True)
+
     # -------------------------------------------------------------
     # MODULE 2: BATCH SPECTRAL ANALYSIS
     # -------------------------------------------------------------
@@ -1075,6 +1154,30 @@ def main():
         fig_dsi = "reports/figures/dsi_actual_vs_predicted.png"
         if os.path.exists(fig_dsi):
             st.image(fig_dsi, caption="Figure 5: Disease Severity Index Actual vs Predicted Parity Plot", use_container_width=True)
+
+        st.markdown("#### Global Permutation Feature Importance")
+        col_fi1, col_fi2 = st.columns([1.3, 1.0])
+        with col_fi1:
+            fig_fi = "reports/figures/feature_importance_classifier.png"
+            if os.path.exists(fig_fi):
+                st.image(fig_fi, caption="Figure 6: Global Permutation Feature Importance (Classifier)", use_container_width=True)
+            else:
+                st.info("Run `python -m src.evaluate` to generate permutation feature importance.")
+        with col_fi2:
+            eval_path = "models/evaluation_results.json"
+            if os.path.exists(eval_path):
+                with open(eval_path, "r", encoding="utf-8") as f:
+                    eval_data = json.load(f)
+                perm_clf = eval_data.get("permutation_importance_classifier", [])
+                if perm_clf:
+                    perm_df = pd.DataFrame(perm_clf[:10]).rename(
+                        columns={
+                            "feature": "Feature",
+                            "importance_mean": "F1 Drop (Mean)",
+                            "importance_std": "Std Dev",
+                        }
+                    )
+                    st.dataframe(perm_df, use_container_width=True, hide_index=True)
 
     # -------------------------------------------------------------
     # MODULE 5: SCIENTIFIC BACKGROUND & METHODOLOGY
