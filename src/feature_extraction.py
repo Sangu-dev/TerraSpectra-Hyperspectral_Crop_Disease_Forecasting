@@ -4,12 +4,22 @@ Extracts biophysically grounded narrowband vegetation indices, Red Edge inflecti
 metrics, and performs leakage-free dimensionality reduction (PCA and band selection).
 """
 
-from typing import List, Optional
+from typing import Dict, List, Optional
 import numpy as np
 import pandas as pd
 from sklearn.decomposition import PCA
 from sklearn.ensemble import RandomForestClassifier
 from scipy.signal import savgol_filter
+
+
+SPECTRAL_REGIONS = [
+    ("Blue Chlorophyll (400-500 nm)", 400.0, 500.0),
+    ("Green Peak (530-570 nm)", 530.0, 570.0),
+    ("Red Chlorophyll Abs (650-680 nm)", 650.0, 680.0),
+    ("Red Edge Transition (690-750 nm)", 690.0, 750.0),
+    ("NIR Mesophyll Plateau (750-900 nm)", 750.0, 900.0),
+    ("Water Absorption (940-990 nm)", 940.0, 990.0),
+]
 
 
 def find_nearest_band_idx(wavelengths: np.ndarray, target_wl: float) -> int:
@@ -128,23 +138,87 @@ class HyperspectralFeatureExtractor:
         self.explained_variance_ratio_: Optional[np.ndarray] = None
         self.top_band_indices: Optional[np.ndarray] = None
         self.top_band_wavelengths: Optional[np.ndarray] = None
+        self.band_importances_: Optional[np.ndarray] = None
+        self.healthy_mean_spectrum_: Optional[np.ndarray] = None
+        self.healthy_std_spectrum_: Optional[np.ndarray] = None
+        self.feature_mean_: Optional[np.ndarray] = None
+        self.feature_std_: Optional[np.ndarray] = None
+        self.healthy_feature_mean_: Optional[np.ndarray] = None
+        self.healthy_feature_std_: Optional[np.ndarray] = None
 
     def fit(self, X_train: np.ndarray, y_train: Optional[np.ndarray] = None, wavelengths: Optional[np.ndarray] = None) -> "HyperspectralFeatureExtractor":
-        """Fit PCA and determine top discriminative bands on training data only."""
+        """Fit PCA, rank discriminative bands, and record healthy reference statistics on training data only."""
         self.pca.fit(X_train)
         self.explained_variance_ratio_ = self.pca.explained_variance_ratio_
+        self.is_fitted = True
 
         # Rank bands using a quick Random Forest classifier if labels provided
         if y_train is not None and wavelengths is not None:
             rf = RandomForestClassifier(n_estimators=50, random_state=self.random_state, max_depth=8)
             rf.fit(X_train, y_train)
             importances = rf.feature_importances_
+            self.band_importances_ = importances
             # Top 10 diagnostic bands
             self.top_band_indices = np.argsort(importances)[::-1][:10]
             self.top_band_wavelengths = wavelengths[self.top_band_indices]
 
-        self.is_fitted = True
+        if wavelengths is not None:
+            feats_train = self.transform(X_train, wavelengths)
+            self.feature_mean_ = np.mean(feats_train, axis=0)
+            self.feature_std_ = np.maximum(np.std(feats_train, axis=0), 1e-6)
+
+            if y_train is not None:
+                y_arr = np.asarray(y_train, dtype=str)
+                healthy_mask = y_arr == "Healthy"
+                if np.any(healthy_mask):
+                    h_spectra = X_train[healthy_mask]
+                    h_feats = feats_train[healthy_mask]
+                    self.healthy_mean_spectrum_ = np.mean(h_spectra, axis=0)
+                    self.healthy_std_spectrum_ = np.maximum(np.std(h_spectra, axis=0), 1e-6)
+                    self.healthy_feature_mean_ = np.mean(h_feats, axis=0)
+                    self.healthy_feature_std_ = np.maximum(np.std(h_feats, axis=0), 1e-6)
+
         return self
+
+    def compute_spectral_residual(
+        self, spectrum: np.ndarray, wavelengths: np.ndarray
+    ) -> Dict[str, object]:
+        """Compute per-band and region-level residuals vs. the fitted Healthy baseline."""
+        spec_1d = np.asarray(spectrum, dtype=np.float64).ravel()
+        ref_mean = getattr(self, "healthy_mean_spectrum_", None)
+        ref_std = getattr(self, "healthy_std_spectrum_", None)
+        if ref_mean is None or ref_std is None:
+            return {
+                "available": False,
+                "wavelengths_nm": wavelengths.tolist(),
+                "delta": np.zeros_like(spec_1d).tolist(),
+                "z_score": np.zeros_like(spec_1d).tolist(),
+                "regions": [],
+            }
+
+        delta = spec_1d - ref_mean
+        z_score = delta / np.maximum(ref_std, 1e-6)
+
+        regions = []
+        for name, lo_nm, hi_nm in SPECTRAL_REGIONS:
+            mask = (wavelengths >= lo_nm) & (wavelengths <= hi_nm)
+            if not np.any(mask):
+                continue
+            regions.append({
+                "region": name,
+                "mean_delta": round(float(np.mean(delta[mask])), 4),
+                "mean_z_score": round(float(np.mean(z_score[mask])), 2),
+                "max_abs_z": round(float(np.max(np.abs(z_score[mask]))), 2),
+            })
+
+        regions.sort(key=lambda r: r["max_abs_z"], reverse=True)
+        return {
+            "available": True,
+            "wavelengths_nm": wavelengths.tolist(),
+            "delta": np.round(delta, 5).tolist(),
+            "z_score": np.round(z_score, 3).tolist(),
+            "regions": regions,
+        }
 
     def transform(self, X: np.ndarray, wavelengths: np.ndarray) -> np.ndarray:
         """Transform spectra into engineered feature matrix (VIs + PCA components).

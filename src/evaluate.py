@@ -18,6 +18,7 @@ import seaborn as sns
 if __package__ is None or __package__ == "":
     sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
+from sklearn.inspection import permutation_importance
 from sklearn.metrics import (
     classification_report,
     confusion_matrix,
@@ -226,6 +227,28 @@ def plot_dsi_regression(
     print(f"  [Saved Figure] DSI actual vs predicted -> {save_path}")
 
 
+def plot_permutation_importance(
+    importance_records: List[Dict[str, Any]], save_path: str, title: str, xlabel: str
+) -> None:
+    """Plot horizontal bar chart of permutation feature importances with +/- 1 SD error bars."""
+    top_records = list(reversed(importance_records[:12]))
+    names = [r["feature"] for r in top_records]
+    means = [r["importance_mean"] for r in top_records]
+    stds = [r["importance_std"] for r in top_records]
+
+    plt.figure(figsize=(8.5, 5.5), dpi=300)
+    colors = ["#2e7d32" if not n.startswith("pca_") else "#1565c0" for n in names]
+    plt.barh(names, means, xerr=stds, color=colors, alpha=0.88, ecolor="#455a64", capsize=3)
+    plt.axvline(0.0, color="#666666", linestyle="--", linewidth=0.9)
+    plt.title(title, fontsize=12, fontweight="bold", pad=10)
+    plt.xlabel(xlabel, fontsize=10, fontweight="bold")
+    plt.ylabel("Engineered Feature", fontsize=10, fontweight="bold")
+    plt.tight_layout()
+    plt.savefig(save_path)
+    plt.close()
+    print(f"  [Saved Figure] Permutation importance -> {save_path}")
+
+
 def evaluate_system(
     data_path: str = "dataset/raw/wheat_hyperspectral_signatures.csv",
     processed_dir: str = "dataset/processed",
@@ -294,10 +317,56 @@ def evaluate_system(
         y_test_dsi, y_pred_dsi, os.path.join(figures_dir, "dsi_actual_vs_predicted.png"), r2, mae
     )
 
+    # 6. Global Permutation Feature Importance (Classifier & Regressor)
+    clf_perm = permutation_importance(
+        classifier, X_test_feats, y_test_class, n_repeats=15, random_state=42, scoring="f1_macro"
+    )
+    clf_perm_records = sorted(
+        [
+            {
+                "feature": feat,
+                "importance_mean": round(float(mean_val), 5),
+                "importance_std": round(float(std_val), 5),
+            }
+            for feat, mean_val, std_val in zip(feature_cols, clf_perm.importances_mean, clf_perm.importances_std)
+        ],
+        key=lambda r: r["importance_mean"],
+        reverse=True,
+    )
+
+    reg_perm = permutation_importance(
+        regressor, X_test_feats, y_test_dsi, n_repeats=15, random_state=42, scoring="neg_mean_absolute_error"
+    )
+    reg_perm_records = sorted(
+        [
+            {
+                "feature": feat,
+                "importance_mean": round(float(mean_val), 5),
+                "importance_std": round(float(std_val), 5),
+            }
+            for feat, mean_val, std_val in zip(feature_cols, reg_perm.importances_mean, reg_perm.importances_std)
+        ],
+        key=lambda r: r["importance_mean"],
+        reverse=True,
+    )
+
+    plot_permutation_importance(
+        clf_perm_records,
+        os.path.join(figures_dir, "feature_importance_classifier.png"),
+        title="TerraSpectra: Global Permutation Feature Importance (Classifier)",
+        xlabel="Macro F1 Drop When Permuted",
+    )
+
+    print("\n--- TOP 5 DIAGNOSTIC FEATURES (PERMUTATION IMPORTANCE) ---")
+    for rec in clf_perm_records[:5]:
+        print(f"  {rec['feature']:<20} | F1 Drop: {rec['importance_mean']:.4f} (+/- {rec['importance_std']:.4f})")
+
     results = {
         "classification_metrics": clf_report,
         "auc_per_class": auc_scores,
         "regression_metrics": {"mae": float(mae), "rmse": float(rmse), "r2": float(r2)},
+        "permutation_importance_classifier": clf_perm_records,
+        "permutation_importance_regressor": reg_perm_records,
     }
 
     results_path = os.path.join(models_dir, "evaluation_results.json")
