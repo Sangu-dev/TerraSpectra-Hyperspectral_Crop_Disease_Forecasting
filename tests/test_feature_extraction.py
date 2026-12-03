@@ -48,6 +48,20 @@ def test_hyperspectral_feature_extractor(mock_spectra_and_wl):
     assert not np.isnan(features).any()
 
 
+def test_spectral_residual_and_healthy_baseline(mock_spectra_and_wl):
+    spectra, wl = mock_spectra_and_wl
+    labels = np.array(["Healthy"] * 5 + ["Stripe_Rust"] * 5)
+    extractor = HyperspectralFeatureExtractor(n_components=4, random_state=42)
+    extractor.fit(spectra, y_train=labels, wavelengths=wl)
+
+    assert extractor.healthy_mean_spectrum_ is not None
+    assert extractor.healthy_feature_mean_ is not None
+    res = extractor.compute_spectral_residual(spectra[6], wl)
+    assert res["available"] is True
+    assert len(res["z_score"]) == len(wl)
+    assert len(res["regions"]) >= 4
+
+
 def test_feature_names():
     names = get_feature_names(n_pca=10)
     assert len(names) == 19

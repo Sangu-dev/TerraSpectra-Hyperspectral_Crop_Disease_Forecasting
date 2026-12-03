@@ -39,7 +39,17 @@ def test_single_spectrum_prediction(engine):
     assert "uncertainty_flag" in result
     assert "review_status" in result
     assert "uncertainty_reason" in result
+    assert "explanation" in result
     assert "vegetation_indices" in result
+
+    expl = result["explanation"]
+    assert len(expl["top_features"]) > 0
+    assert expl["spectral_residual"]["available"] is True
+    assert len(expl["diagnostic_bands"]) > 0
+    assert isinstance(expl["biophysical_summary"], str) and len(expl["biophysical_summary"]) > 0
+
+    direct_expl = engine.explain_single_spectrum(sample_spectrum, top_k=5)
+    assert len(direct_expl["top_features"]) == 5
 
     # Check value bounds
     assert 0.0 <= result["confidence_score"] <= 1.0
