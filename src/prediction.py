@@ -10,7 +10,11 @@ import joblib
 import numpy as np
 import pandas as pd
 
-from src.feature_extraction import HyperspectralFeatureExtractor, compute_vegetation_indices
+from src.feature_extraction import (
+    HyperspectralFeatureExtractor,
+    compute_vegetation_indices,
+    get_feature_names,
+)
 from src.preprocessing import SpectralPreprocessor
 
 
@@ -132,6 +136,108 @@ class TerraSpectraInferenceEngine:
             "uncertainty_reason": "; ".join(reasons),
         }
 
+    def _compute_local_explanation(
+        self,
+        spectra_proc: np.ndarray,
+        X_feats: np.ndarray,
+        pred_class: str,
+        confidence: float,
+        top_k: int = 8,
+    ) -> Dict[str, Any]:
+        """Compute local feature attributions (baseline occlusion) and spectral residuals."""
+        n_feats = X_feats.shape[1]
+        n_pca = getattr(self.feature_extractor, "n_components", max(0, n_feats - 9))
+        feat_names = get_feature_names(n_pca=n_pca)
+        if len(feat_names) != n_feats:
+            feat_names = [f"feature_{i}" for i in range(n_feats)]
+
+        baseline = getattr(self.feature_extractor, "healthy_feature_mean_", None)
+        baseline_std = getattr(self.feature_extractor, "healthy_feature_std_", None)
+        if baseline is None:
+            baseline = getattr(self.feature_extractor, "feature_mean_", None)
+            baseline_std = getattr(self.feature_extractor, "feature_std_", None)
+        if baseline is None:
+            baseline = np.zeros(n_feats, dtype=np.float64)
+        if baseline_std is None:
+            baseline_std = np.ones(n_feats, dtype=np.float64)
+
+        # Vectorized baseline-occlusion sensitivity across all engineered features
+        X_occ = np.repeat(X_feats, n_feats, axis=0)
+        idx = np.arange(n_feats)
+        X_occ[idx, idx] = baseline[idx]
+
+        pred_idx = self.classes.index(pred_class)
+        occ_probs = self.classifier.predict_proba(X_occ)[:, pred_idx]
+        deltas = confidence - occ_probs
+
+        attributions = []
+        for j, name in enumerate(feat_names):
+            z_shift = (X_feats[0, j] - baseline[j]) / max(float(baseline_std[j]), 1e-6)
+            attributions.append({
+                "feature": name,
+                "value": round(float(X_feats[0, j]), 4),
+                "healthy_baseline": round(float(baseline[j]), 4),
+                "prob_impact": round(float(deltas[j]), 4),
+                "z_shift": round(float(z_shift), 2),
+            })
+
+        attributions.sort(key=lambda item: abs(item["prob_impact"]), reverse=True)
+
+        spectral_residual = (
+            self.feature_extractor.compute_spectral_residual(spectra_proc[0], self.wavelengths)
+            if hasattr(self.feature_extractor, "compute_spectral_residual")
+            else {"available": False, "wavelengths_nm": self.wavelengths.tolist(), "delta": [], "z_score": [], "regions": []}
+        )
+
+        diagnostic_bands = []
+        top_wls = getattr(self.feature_extractor, "top_band_wavelengths", None)
+        top_idx = getattr(self.feature_extractor, "top_band_indices", None)
+        z_scores = spectral_residual.get("z_score", [])
+        if top_wls is not None and top_idx is not None:
+            for wl_nm, band_i in zip(top_wls[:6], top_idx[:6]):
+                b_idx = int(band_i)
+                diagnostic_bands.append({
+                    "wavelength_nm": int(wl_nm),
+                    "reflectance": round(float(spectra_proc[0, b_idx]), 4),
+                    "z_score": round(float(z_scores[b_idx]), 2) if b_idx < len(z_scores) else 0.0,
+                })
+
+        top_region_text = ""
+        regions = spectral_residual.get("regions", [])
+        if regions:
+            top_regs = [f"{r['region']} (mean z={r['mean_z_score']:+.2f})" for r in regions[:2]]
+            top_region_text = "; ".join(top_regs)
+        top_driver_names = ", ".join(item["feature"] for item in attributions[:3])
+
+        summary = (
+            f"Top model drivers for {pred_class.replace('_', ' ')}: {top_driver_names}."
+            + (f" Largest spectral departures vs. Healthy: {top_region_text}." if top_region_text else "")
+        )
+
+        return {
+            "top_features": attributions[:top_k],
+            "all_features": attributions,
+            "spectral_residual": spectral_residual,
+            "diagnostic_bands": diagnostic_bands,
+            "biophysical_summary": summary,
+        }
+
+    def explain_single_spectrum(self, spectrum: Union[np.ndarray, List[float]], top_k: int = 8) -> Dict[str, Any]:
+        """Return per-sample local feature attributions and spectral residuals for a single spectrum."""
+        spectrum_arr = np.asarray(spectrum, dtype=np.float64).reshape(1, -1)
+        expected_bands = len(self.wavelengths)
+        if spectrum_arr.shape[1] != expected_bands:
+            raise ValueError(f"Input spectrum has {spectrum_arr.shape[1]} bands; expected {expected_bands} bands.")
+        if np.isnan(spectrum_arr).any() or np.isinf(spectrum_arr).any():
+            raise ValueError("Input spectrum contains NaN or infinite values.")
+        if np.any(spectrum_arr < 0.0) or np.any(spectrum_arr > 1.0):
+            raise ValueError("Reflectance values must be bounded between 0.0 and 1.0.")
+
+        spectra_proc, X_feats = self._preprocess_and_extract(spectrum_arr)
+        pred_class = self.classifier.predict(X_feats)[0]
+        confidence = float(np.max(self.classifier.predict_proba(X_feats)[0]))
+        return self._compute_local_explanation(spectra_proc, X_feats, pred_class, confidence, top_k=top_k)
+
     def predict_single_spectrum(self, spectrum: Union[np.ndarray, List[float]]) -> Dict[str, Any]:
         """Run complete inference on a single 151-band hyperspectral reflectance signature.
 
@@ -173,6 +279,9 @@ class TerraSpectraInferenceEngine:
         vi_df = compute_vegetation_indices(spectra_proc, self.wavelengths)
         vi_dict = {k: round(float(v[0]), 4) for k, v in vi_df.to_dict(orient="list").items()}
 
+        # 5. Local Spectral Explainability & Band Attribution
+        explanation = self._compute_local_explanation(spectra_proc, X_feats, pred_class, confidence)
+
         return {
             "predicted_condition": pred_class,
             "confidence_score": round(confidence, 4),
@@ -185,6 +294,7 @@ class TerraSpectraInferenceEngine:
             "review_status": guardrail["review_status"],
             "uncertainty_reason": guardrail["uncertainty_reason"],
             "vegetation_indices": vi_dict,
+            "explanation": explanation,
             "wavelengths_nm": self.wavelengths.tolist(),
             "reflectance_values": spectrum_arr[0].tolist(),
         }
