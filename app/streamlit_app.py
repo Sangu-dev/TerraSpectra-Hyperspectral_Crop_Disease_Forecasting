@@ -13,7 +13,8 @@ import io
 import json
 import os
 import sys
-from typing import Optional, Tuple
+import tempfile
+from typing import Any, Dict, List, Optional, Tuple
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -28,8 +29,22 @@ from scripts.generate_hyperspectral_dataset import (
     simulate_powdery_mildew,
     simulate_stripe_rust,
 )
+from src.data_loader import (
+    load_hyperspectral_file,
+    normalize_reflectance_scale,
+    parse_band_columns,
+    resample_spectra_to_grid,
+)
 from src.prediction import TerraSpectraInferenceEngine
 from src.preprocessing import savitzky_golay_smooth
+
+
+SCALE_MODE_OPTIONS: Dict[str, str] = {
+    "Auto-detect": "auto",
+    "Unit [0.0 – 1.0]": "unit",
+    "Percent [0 – 100%]": "percent",
+    "Scaled DN [0 – 10,000]": "dn_10000",
+}
 
 
 # Page configuration
@@ -162,13 +177,17 @@ def parse_uploaded_single_spectrum(
     filename: str,
     expected_bands: list[str],
     expected_wavelengths: np.ndarray,
-) -> pd.DataFrame:
-    """Parse an uploaded single-spectrum CSV or JSON into a normalized DataFrame.
+    reflectance_scale: str = "auto",
+    custom_wl_bounds: Tuple[float, float] = (400.0, 1000.0),
+) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+    """Parse an uploaded CSV, JSON, or NPY spectrum with unit scaling and VNIR resampling.
 
-    Returns a DataFrame containing `sample_label` and all `expected_bands` columns.
+    Returns a tuple of (normalized DataFrame with `sample_label` and `expected_bands`, adapter metadata).
     """
     ext = os.path.splitext(filename.lower())[1]
-    n_expected = len(expected_bands)
+    src_wl: Optional[np.ndarray] = None
+    labels: List[str] = []
+    spectra: Optional[np.ndarray] = None
 
     if ext == ".csv":
         try:
@@ -179,20 +198,6 @@ def parse_uploaded_single_spectrum(
         if df.empty:
             raise ValueError("Uploaded CSV file is empty.")
 
-        # Case 1: Wide format containing band_<wl> columns
-        if all(col in df.columns for col in expected_bands):
-            out_df = df[expected_bands].apply(pd.to_numeric, errors="coerce")
-            if out_df.isna().any().any():
-                raise ValueError("Uploaded CSV contains non-numeric or missing values in spectral band columns.")
-            labels = (
-                df["sample_id"].astype(str).tolist()
-                if "sample_id" in df.columns
-                else [f"Row {i + 1}" for i in range(len(df))]
-            )
-            out_df.insert(0, "sample_label", labels)
-            return out_df
-
-        # Case 2: Tall 2-column format (wavelength, reflectance)
         lower_map = {c.strip().lower(): c for c in df.columns}
         if "wavelength" in lower_map and "reflectance" in lower_map:
             wl_col = lower_map["wavelength"]
@@ -201,65 +206,208 @@ def parse_uploaded_single_spectrum(
             if tall.isna().any().any():
                 raise ValueError("Uploaded wavelength/reflectance CSV contains non-numeric or missing values.")
             tall = tall.sort_values(wl_col)
-            if len(tall) != n_expected or not np.allclose(tall[wl_col].to_numpy(), expected_wavelengths, atol=1e-6):
-                raise ValueError(
-                    f"Tall CSV wavelengths must match the {n_expected} calibrated bands ({expected_wavelengths[0]}-{expected_wavelengths[-1]} nm)."
-                )
-            row_dict = {"sample_label": filename}
-            for col, val in zip(expected_bands, tall[ref_col].to_numpy(dtype=float)):
-                row_dict[col] = val
-            return pd.DataFrame([row_dict])
+            src_wl = tall[wl_col].to_numpy(dtype=np.float64)
+            spectra = tall[ref_col].to_numpy(dtype=np.float64).reshape(1, -1)
+            labels = [filename]
+        else:
+            src_cols, src_wl = parse_band_columns(list(df.columns))
+            band_df = df[src_cols].apply(pd.to_numeric, errors="coerce")
+            if band_df.isna().any().any():
+                raise ValueError("Uploaded CSV contains non-numeric or missing values in spectral band columns.")
+            spectra = band_df.to_numpy(dtype=np.float64)
+            labels = (
+                df["sample_id"].astype(str).tolist()
+                if "sample_id" in df.columns
+                else [f"Row {i + 1}" for i in range(len(df))]
+            )
 
-        raise ValueError(
-            f"CSV must contain all {n_expected} band columns (e.g., '{expected_bands[0]}'..'{expected_bands[-1]}') "
-            "or 'wavelength' and 'reflectance' columns."
-        )
-
-    if ext == ".json":
+    elif ext == ".json":
         try:
             payload = json.loads(file_bytes.decode("utf-8"))
         except Exception as exc:
             raise ValueError(f"Could not parse JSON file: {exc}") from exc
 
-        records = []
-        # Case 1: Plain list of reflectance floats
         if isinstance(payload, list) and payload and all(isinstance(v, (int, float)) for v in payload):
-            if len(payload) != n_expected:
-                raise ValueError(f"JSON reflectance array has {len(payload)} values; expected {n_expected}.")
-            row = {"sample_label": filename}
-            row.update({col: float(val) for col, val in zip(expected_bands, payload)})
-            records.append(row)
+            spectra = np.asarray(payload, dtype=np.float64).reshape(1, -1)
+            src_wl = (
+                expected_wavelengths.copy()
+                if spectra.shape[1] == len(expected_wavelengths)
+                else np.linspace(custom_wl_bounds[0], custom_wl_bounds[1], spectra.shape[1])
+            )
+            labels = [filename]
         else:
             items = payload if isinstance(payload, list) else [payload]
             if not items or not all(isinstance(item, dict) for item in items):
-                raise ValueError("JSON must be an object, a list of objects, or a 151-element reflectance array.")
+                raise ValueError("JSON must be an object, a list of objects, or a numeric reflectance array.")
+
+            rows_list: List[np.ndarray] = []
             for idx, item in enumerate(items):
                 label = str(item.get("sample_id", f"{filename} [{idx + 1}]"))
-                if all(col in item for col in expected_bands):
-                    row = {"sample_label": label}
+                labels.append(label)
+                if any(str(k).lower().startswith("band_") for k in item.keys()):
+                    src_cols, item_wl = parse_band_columns(list(item.keys()))
+                    if src_wl is None:
+                        src_wl = item_wl
                     try:
-                        row.update({col: float(item[col]) for col in expected_bands})
+                        rows_list.append(np.array([float(item[col]) for col in src_cols], dtype=np.float64))
                     except (TypeError, ValueError) as exc:
                         raise ValueError("JSON band values must be numeric.") from exc
-                    records.append(row)
                 elif "reflectance_values" in item or "reflectance" in item:
                     vals = item.get("reflectance_values", item.get("reflectance"))
-                    if not isinstance(vals, list) or len(vals) != n_expected:
-                        raise ValueError(f"JSON 'reflectance' list must contain {n_expected} numeric values.")
-                    row = {"sample_label": label}
+                    if not isinstance(vals, list) or not vals:
+                        raise ValueError("JSON 'reflectance' / 'reflectance_values' must be a non-empty list.")
                     try:
-                        row.update({col: float(val) for col, val in zip(expected_bands, vals)})
+                        row_arr = np.array([float(v) for v in vals], dtype=np.float64)
                     except (TypeError, ValueError) as exc:
                         raise ValueError("JSON reflectance values must be numeric.") from exc
-                    records.append(row)
+                    if "wavelengths_nm" in item and isinstance(item["wavelengths_nm"], list):
+                        src_wl = np.asarray(item["wavelengths_nm"], dtype=np.float64)
+                    elif src_wl is None:
+                        src_wl = (
+                            expected_wavelengths.copy()
+                            if len(row_arr) == len(expected_wavelengths)
+                            else np.linspace(custom_wl_bounds[0], custom_wl_bounds[1], len(row_arr))
+                        )
+                    rows_list.append(row_arr)
                 else:
                     raise ValueError(
-                        f"JSON object must contain '{expected_bands[0]}'..'{expected_bands[-1]}' keys or a 'reflectance' / 'reflectance_values' array."
+                        "JSON object must contain 'band_<wl>' keys or a 'reflectance' / 'reflectance_values' array."
                     )
+            spectra = np.vstack(rows_list)
 
-        return pd.DataFrame(records)
+    elif ext == ".npy":
+        try:
+            raw_arr = np.load(io.BytesIO(file_bytes), allow_pickle=False)
+        except Exception as exc:
+            raise ValueError(f"Could not parse NumPy .npy file: {exc}") from exc
 
-    raise ValueError(f"Unsupported file type '{ext}'. Please upload a .csv or .json file.")
+        if raw_arr.ndim == 1:
+            spectra = raw_arr.reshape(1, -1).astype(np.float64)
+            labels = [filename]
+        elif raw_arr.ndim == 2:
+            spectra = raw_arr.astype(np.float64)
+            labels = [f"{filename} [{i + 1}]" for i in range(spectra.shape[0])]
+        elif raw_arr.ndim == 3:
+            h, w, b = raw_arr.shape
+            spectra = raw_arr.reshape(h * w, b).astype(np.float64)
+            labels = [f"PX_{r}_{c}" for r in range(h) for c in range(w)]
+        else:
+            raise ValueError(f"NumPy array must be 1D, 2D, or 3D; got {raw_arr.ndim}D.")
+
+        if np.isnan(spectra).any() or np.isinf(spectra).any():
+            raise ValueError("Uploaded .npy array contains NaN or infinite values.")
+
+        src_wl = (
+            expected_wavelengths.copy()
+            if spectra.shape[1] == len(expected_wavelengths)
+            else np.linspace(custom_wl_bounds[0], custom_wl_bounds[1], spectra.shape[1])
+        )
+    else:
+        raise ValueError(f"Unsupported file type '{ext}'. Please upload a .csv, .json, or .npy file.")
+
+    assert spectra is not None and src_wl is not None
+    source_bands = int(spectra.shape[1])
+    scaled_spectra, scale_factor = normalize_reflectance_scale(spectra, scale_mode=reflectance_scale)
+    needs_resample = len(src_wl) != len(expected_wavelengths) or not np.allclose(src_wl, expected_wavelengths, atol=1e-6)
+    if needs_resample:
+        calibrated = resample_spectra_to_grid(scaled_spectra, src_wl, expected_wavelengths)
+        calibrated = np.clip(calibrated, 0.0, 1.0)
+    else:
+        calibrated = scaled_spectra
+
+    out_df = pd.DataFrame(calibrated, columns=expected_bands)
+    out_df.insert(0, "sample_label", labels)
+    adapter_info = {
+        "source_format": ext.lstrip("."),
+        "source_bands": source_bands,
+        "target_bands": len(expected_bands),
+        "scale_factor_applied": float(scale_factor),
+        "resampled": bool(needs_resample),
+    }
+    return out_df, adapter_info
+
+
+def parse_uploaded_batch_files(
+    uploaded_files: list,
+    expected_wavelengths: np.ndarray,
+    reflectance_scale: str = "auto",
+    custom_wl_bounds: Tuple[float, float] = (400.0, 1000.0),
+) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+    """Parse uploaded CSV, NumPy (.npy), or ENVI (.hdr + companion binary) files for batch inference."""
+    if not uploaded_files:
+        raise ValueError("No files uploaded.")
+
+    file_map = {os.path.basename(f.name): f.getvalue() for f in uploaded_files}
+    exts = {os.path.splitext(name.lower())[1]: name for name in file_map.keys()}
+
+    if ".hdr" in exts:
+        hdr_name = exts[".hdr"]
+        if len(file_map) < 2:
+            raise ValueError(
+                "ENVI ingestion requires both the `.hdr` header file and its companion binary data file "
+                "(`.bil`, `.bsq`, `.bip`, `.dat`, or `.raw`). Select both files together."
+            )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for fname, fbytes in file_map.items():
+                with open(os.path.join(tmpdir, fname), "wb") as handle:
+                    handle.write(fbytes)
+            hdr_path = os.path.join(tmpdir, hdr_name)
+            df, meta = load_hyperspectral_file(
+                hdr_path,
+                target_wavelengths=expected_wavelengths,
+                reflectance_scale=reflectance_scale,
+                resample=True,
+            )
+            meta["already_scaled"] = True
+            return df, meta
+
+    if len(uploaded_files) > 1:
+        raise ValueError("Multiple files are only supported for ENVI pairs (`.hdr` + binary cube).")
+
+    fname, fbytes = next(iter(file_map.items()))
+    ext = os.path.splitext(fname.lower())[1]
+
+    if ext == ".csv":
+        try:
+            df = pd.read_csv(io.BytesIO(fbytes))
+        except Exception as exc:
+            raise ValueError(f"Could not parse uploaded CSV file: {exc}") from exc
+        if df.empty:
+            raise ValueError("Uploaded CSV contains no data rows.")
+        src_cols, src_wl = parse_band_columns(list(df.columns))
+        meta = {
+            "source_format": "csv",
+            "source_bands": len(src_cols),
+            "target_bands": len(expected_wavelengths),
+            "resampled": len(src_wl) != len(expected_wavelengths)
+            or not np.allclose(src_wl, expected_wavelengths, atol=1e-6),
+            "already_scaled": False,
+        }
+        return df, meta
+
+    if ext == ".npy":
+        with tempfile.TemporaryDirectory() as tmpdir:
+            npy_path = os.path.join(tmpdir, fname)
+            with open(npy_path, "wb") as handle:
+                handle.write(fbytes)
+            arr_peek = np.load(io.BytesIO(fbytes), allow_pickle=False)
+            n_bands = arr_peek.shape[-1] if arr_peek.ndim >= 1 else 0
+            src_wl = (
+                None
+                if n_bands == len(expected_wavelengths)
+                else np.linspace(custom_wl_bounds[0], custom_wl_bounds[1], n_bands)
+            )
+            df, meta = load_hyperspectral_file(
+                npy_path,
+                source_wavelengths=src_wl,
+                target_wavelengths=expected_wavelengths,
+                reflectance_scale=reflectance_scale,
+                resample=True,
+            )
+            meta["already_scaled"] = True
+            return df, meta
+
+    raise ValueError(f"Unsupported batch format '{ext}'. Supported: `.csv`, `.npy`, or ENVI `.hdr` + data binary.")
 
 
 def render_batch_results(results_df: pd.DataFrame, download_filename: str, key_prefix: str) -> None:
@@ -608,32 +756,54 @@ def main():
                 mime="text/csv",
             )
 
-        else:  # Upload Single Spectrum (CSV / JSON)
-            with st.expander("Accepted CSV / JSON Spectrum Formats"):
+        else:  # Upload Single Spectrum (CSV / JSON / NPY)
+            with st.expander("Accepted Sensor Formats (CSV / JSON / NPY + Auto-Resampling & Scaling)"):
                 st.markdown(
                     """
-                    - **Wide CSV:** Contains `band_400`, `band_404`, ..., `band_1000` columns (1 or more rows).
-                    - **Tall CSV:** Contains `wavelength` and `reflectance` columns matching `400–1000 nm` at `4 nm` resolution (`151` rows).
-                    - **JSON:** Either a `151`-element float array, an object with `band_400`..`band_1000` keys, or an object with a `reflectance` / `reflectance_values` list.
+                    - **Wide CSV:** Contains `band_<wl>` columns on any VNIR grid (e.g. 2 nm, 4 nm, or 5 nm steps from 400–1000 nm).
+                    - **Tall CSV:** Contains `wavelength` and `reflectance` columns across VNIR (auto-resampled onto the calibrated 4 nm grid).
+                    - **JSON:** Float array, `band_<wl>` object, or `reflectance` / `reflectance_values` object (optional `wavelengths_nm`).
+                    - **NumPy (`.npy`):** 1D, 2D, or 3D cube array; if band count differs from 151, specify the sensor's wavelength range below.
                     """
                 )
 
+            ad_col1, ad_col2, ad_col3 = st.columns([1.4, 1.0, 1.0])
+            with ad_col1:
+                single_scale_label = st.selectbox(
+                    "Reflectance Scale:",
+                    list(SCALE_MODE_OPTIONS.keys()),
+                    key="single_scale_mode",
+                )
+            with ad_col2:
+                single_wl_min = st.number_input("Grid Min (nm, if headerless)", value=400.0, step=10.0, key="single_wl_min")
+            with ad_col3:
+                single_wl_max = st.number_input("Grid Max (nm, if headerless)", value=1000.0, step=10.0, key="single_wl_max")
+
             uploaded_single = st.file_uploader(
-                "Upload Single-Sample Spectrum (.csv or .json)",
-                type=["csv", "json"],
+                "Upload Single-Sample Spectrum (.csv, .json, or .npy)",
+                type=["csv", "json", "npy"],
                 key="single_spectrum_uploader",
             )
             if uploaded_single is not None:
                 try:
-                    parsed_df = parse_uploaded_single_spectrum(
+                    parsed_df, adapter_info = parse_uploaded_single_spectrum(
                         uploaded_single.getvalue(),
                         uploaded_single.name,
                         engine.band_columns,
                         engine.wavelengths,
+                        reflectance_scale=SCALE_MODE_OPTIONS[single_scale_label],
+                        custom_wl_bounds=(float(single_wl_min), float(single_wl_max)),
                     )
                 except ValueError as exc:
                     st.error(f"Upload validation error: {exc}")
                 else:
+                    if adapter_info["resampled"] or adapter_info["scale_factor_applied"] != 1.0:
+                        st.caption(
+                            f"Sensor Adapter: {adapter_info['source_format'].upper()} | "
+                            f"{adapter_info['source_bands']} -> {adapter_info['target_bands']} bands "
+                            f"({'resampled' if adapter_info['resampled'] else 'native grid'}) | "
+                            f"Scale ÷{adapter_info['scale_factor_applied']:g}"
+                        )
                     if len(parsed_df) > 1:
                         selected_idx = st.selectbox(
                             "Multiple spectra detected — select sample to inspect:",
@@ -647,7 +817,7 @@ def main():
                     spectrum = chosen_row[engine.band_columns].to_numpy(dtype=np.float64)
                     plot_subtitle = f"Uploaded Sample: {chosen_row['sample_label']}"
             else:
-                st.info("Upload a `.csv` or `.json` spectrum file above to diagnose a custom canopy measurement.")
+                st.info("Upload a `.csv`, `.json`, or `.npy` spectrum file above to diagnose a custom canopy measurement.")
 
         if spectrum is not None:
             try:
@@ -846,38 +1016,58 @@ def main():
     # MODULE 2: BATCH SPECTRAL ANALYSIS
     # -------------------------------------------------------------
     elif menu == "📊 Batch Spectral Analysis":
-        st.subheader("Batch Hyperspectral CSV Processing")
-        st.write("Upload a CSV file containing continuous hyperspectral bands (`band_400`, `band_404`, ..., `band_1000`) for resilient batch forecasting and field triage.")
+        st.subheader("Batch Multi-Sensor Hyperspectral Processing")
+        st.write(
+            "Upload a `.csv` (any VNIR `band_<wl>` spacing), NumPy `.npy` matrix/cube, or ENVI `.hdr` + binary data pair "
+            "(`.img`/`.bil`/`.bsq`/`.bip`/`.dat`/`.raw`) for unit normalization, resampling, and resilient triage."
+        )
 
-        uploaded_file = st.file_uploader("Upload Hyperspectral CSV File", type=["csv"])
-        if uploaded_file is not None:
+        b_col1, b_col2, b_col3 = st.columns([1.4, 1.0, 1.0])
+        with b_col1:
+            batch_scale_label = st.selectbox(
+                "Reflectance Scale Mode:",
+                list(SCALE_MODE_OPTIONS.keys()),
+                key="batch_scale_mode",
+            )
+        with b_col2:
+            batch_wl_min = st.number_input("NPY Min (nm, if headerless)", value=400.0, step=10.0, key="batch_wl_min")
+        with b_col3:
+            batch_wl_max = st.number_input("NPY Max (nm, if headerless)", value=1000.0, step=10.0, key="batch_wl_max")
+
+        uploaded_files = st.file_uploader(
+            "Upload Hyperspectral File(s) (.csv, .npy, or ENVI .hdr + binary)",
+            type=["csv", "npy", "hdr", "img", "bil", "bsq", "bip", "dat", "raw"],
+            accept_multiple_files=True,
+            key="batch_multi_uploader",
+        )
+        if uploaded_files:
             try:
-                batch_df = pd.read_csv(uploaded_file)
-            except Exception as exc:
-                st.error(f"Could not parse uploaded CSV file: {exc}")
+                batch_df, ingest_meta = parse_uploaded_batch_files(
+                    uploaded_files,
+                    engine.wavelengths,
+                    reflectance_scale=SCALE_MODE_OPTIONS[batch_scale_label],
+                    custom_wl_bounds=(float(batch_wl_min), float(batch_wl_max)),
+                )
+            except (ValueError, TypeError, ImportError) as exc:
+                st.error(f"Batch ingestion error: {exc}")
             else:
-                st.write(f"Uploaded dataset contains **{len(batch_df)}** records.")
-                missing_bands = [c for c in engine.band_columns if c not in batch_df.columns]
-
-                if batch_df.empty:
-                    st.error("Uploaded CSV contains no data rows.")
-                elif missing_bands:
-                    st.error(
-                        f"Uploaded file is missing {len(missing_bands)} required spectral band columns "
-                        f"(e.g., {', '.join(missing_bands[:5])})."
-                    )
+                st.write(
+                    f"Loaded **{len(batch_df)}** record(s) from `{ingest_meta['source_format'].upper()}` "
+                    f"({ingest_meta['source_bands']} → {ingest_meta['target_bands']} bands"
+                    f"{', resampled' if ingest_meta.get('resampled') else ''})."
+                )
+                try:
+                    with st.spinner("Processing batch inference..."):
+                        scale_arg = "unit" if ingest_meta.get("already_scaled") else SCALE_MODE_OPTIONS[batch_scale_label]
+                        results_df = engine.predict_batch(batch_df, reflectance_scale=scale_arg)
+                except (ValueError, TypeError) as exc:
+                    st.error(f"Batch validation error: {exc}")
                 else:
-                    try:
-                        with st.spinner("Processing batch inference..."):
-                            results_df = engine.predict_batch(batch_df)
-                    except (ValueError, TypeError) as exc:
-                        st.error(f"Batch validation error: {exc}")
-                    else:
-                        render_batch_results(
-                            results_df,
-                            download_filename="terraspectra_batch_predictions.csv",
-                            key_prefix="uploaded_batch",
-                        )
+                    render_batch_results(
+                        results_df,
+                        download_filename="terraspectra_batch_predictions.csv",
+                        key_prefix="uploaded_batch",
+                    )
         else:
             st.info("No file uploaded. You can test batch processing using a sample batch from the benchmark dataset:")
             if st.button("Process Benchmark Sample Batch (50 Samples)"):
@@ -1118,26 +1308,42 @@ def main():
 
             st.markdown("#### Classifier Benchmark (5-Fold Stratified Cross-Validation)")
             clf_df = pd.DataFrame(meta["all_classifiers_benchmark"])
+            clf_fmt = {
+                "CV_F1_Mean": "{:.4f}",
+                "CV_F1_Std": "{:.4f}",
+                "Test_Accuracy": "{:.4f}",
+                "Test_F1_Macro": "{:.4f}",
+                "Test_LogLoss": "{:.4f}",
+                "Early_DPI_1_4_Detection_Recall": "{:.4f}",
+                "Train_Time_Sec": "{:.3f}s",
+            }
             st.dataframe(
-                clf_df.style.format({
-                    "CV_F1_Mean": "{:.4f}",
-                    "CV_F1_Std": "{:.4f}",
-                    "Test_Accuracy": "{:.4f}",
-                    "Test_F1_Macro": "{:.4f}",
-                    "Train_Time_Sec": "{:.3f}s",
-                }),
+                clf_df.style.format({k: v for k, v in clf_fmt.items() if k in clf_df.columns}),
                 use_container_width=True,
             )
 
+            hgb_tuning = meta.get("hgb_tuning_summary")
+            if hgb_tuning:
+                st.caption(
+                    f"HistGradientBoosting RandomizedSearchCV Best CV F1: **{hgb_tuning['cv_best_f1_macro']:.4f}** | "
+                    f"Calibration: `{hgb_tuning['calibration_method']}` | Params: `{hgb_tuning['best_params']}`"
+                )
+
             st.markdown("#### Disease Severity Regressor Benchmark (DSI %)")
             reg_df = pd.DataFrame(meta["all_regressors_benchmark"])
+            reg_fmt = {
+                "CV_MAE_Mean": "{:.2f}%",
+                "CV_MAE_Std": "{:.2f}%",
+                "CV_RMSE_Mean": "{:.2f}%",
+                "CV_R2_Mean": "{:.4f}",
+                "CV_R2_Std": "{:.4f}",
+                "Test_MAE": "{:.2f}%",
+                "Test_RMSE": "{:.2f}%",
+                "Test_R2": "{:.4f}",
+                "Train_Time_Sec": "{:.3f}s",
+            }
             st.dataframe(
-                reg_df.style.format({
-                    "Test_MAE": "{:.2f}%",
-                    "Test_RMSE": "{:.2f}%",
-                    "Test_R2": "{:.4f}",
-                    "Train_Time_Sec": "{:.3f}s",
-                }),
+                reg_df.style.format({k: v for k, v in reg_fmt.items() if k in reg_df.columns}),
                 use_container_width=True,
             )
 
@@ -1155,6 +1361,12 @@ def main():
         if os.path.exists(fig_dsi):
             st.image(fig_dsi, caption="Figure 5: Disease Severity Index Actual vs Predicted Parity Plot", use_container_width=True)
 
+        eval_path = "models/evaluation_results.json"
+        eval_data: Dict[str, Any] = {}
+        if os.path.exists(eval_path):
+            with open(eval_path, "r", encoding="utf-8") as f:
+                eval_data = json.load(f)
+
         st.markdown("#### Global Permutation Feature Importance")
         col_fi1, col_fi2 = st.columns([1.3, 1.0])
         with col_fi1:
@@ -1164,20 +1376,63 @@ def main():
             else:
                 st.info("Run `python -m src.evaluate` to generate permutation feature importance.")
         with col_fi2:
-            eval_path = "models/evaluation_results.json"
-            if os.path.exists(eval_path):
-                with open(eval_path, "r", encoding="utf-8") as f:
-                    eval_data = json.load(f)
-                perm_clf = eval_data.get("permutation_importance_classifier", [])
-                if perm_clf:
-                    perm_df = pd.DataFrame(perm_clf[:10]).rename(
-                        columns={
-                            "feature": "Feature",
-                            "importance_mean": "F1 Drop (Mean)",
-                            "importance_std": "Std Dev",
-                        }
-                    )
-                    st.dataframe(perm_df, use_container_width=True, hide_index=True)
+            perm_clf = eval_data.get("permutation_importance_classifier", [])
+            if perm_clf:
+                perm_df = pd.DataFrame(perm_clf[:10]).rename(
+                    columns={
+                        "feature": "Feature",
+                        "importance_mean": "F1 Drop (Mean)",
+                        "importance_std": "Std Dev",
+                    }
+                )
+                st.dataframe(perm_df, use_container_width=True, hide_index=True)
+
+        # Stratified Early-Stage (DPI 1-4) Performance
+        stage_metrics = eval_data.get("stage_stratified_metrics", [])
+        if stage_metrics:
+            st.markdown("#### Lifecycle Stage Stratified Performance (Pre-Symptomatic DPI 1–4 Focus)")
+            stage_df = pd.DataFrame(stage_metrics).rename(
+                columns={
+                    "stage": "Infection Stage",
+                    "samples": "Test Samples",
+                    "exact_pathogen_accuracy": "Pathogen Accuracy",
+                    "detection_or_specificity": "Detection / Specificity",
+                    "detection_metric_label": "Metric Definition",
+                }
+            )
+            st.dataframe(
+                stage_df.style.format({"Pathogen Accuracy": "{:.2%}", "Detection / Specificity": "{:.2%}"}),
+                use_container_width=True,
+                hide_index=True,
+            )
+
+        # 151-Band HSI vs 3-Band RGB Ablation Study
+        rgb_comp = eval_data.get("rgb_ablation_comparison", {})
+        if rgb_comp:
+            st.markdown("#### Hyperspectral (151-Band) vs. Broadband RGB (3-Band) Ablation Study")
+            r1, r2, r3, r4 = st.columns(4)
+            with r1:
+                st.metric("HSI Macro F1", f"{rgb_comp['hsi_f1_macro'] * 100:.2f}%", delta=f"+{rgb_comp['f1_macro_gain'] * 100:.1f} pp vs RGB")
+            with r2:
+                st.metric("RGB Best Macro F1", f"{rgb_comp['rgb_f1_macro'] * 100:.2f}%", delta=rgb_comp.get("best_rgb_model", "RGB"), delta_color="off")
+            with r3:
+                st.metric(
+                    "HSI DPI 1–4 Early Recall",
+                    f"{rgb_comp['hsi_dpi_1_4_detection_recall'] * 100:.1f}%",
+                    delta=f"+{rgb_comp['early_detection_recall_gain'] * 100:.1f} pp vs RGB",
+                )
+            with r4:
+                st.metric("RGB DPI 1–4 Early Recall", f"{rgb_comp['rgb_dpi_1_4_detection_recall'] * 100:.1f}%")
+
+            rc1, rc2 = st.columns(2)
+            with rc1:
+                fig_rgb_cmp = "reports/figures/rgb_experiment/hsi_vs_rgb_comparison.png"
+                if os.path.exists(fig_rgb_cmp):
+                    st.image(fig_rgb_cmp, caption="Figure 7: 151-Band HSI vs 3-Band RGB Ablation", use_container_width=True)
+            with rc2:
+                fig_rgb_cm = "reports/figures/rgb_experiment/rgb_confusion_matrix.png"
+                if os.path.exists(fig_rgb_cm):
+                    st.image(fig_rgb_cm, caption="Figure 8: 3-Band RGB Baseline Confusion Matrix", use_container_width=True)
 
     # -------------------------------------------------------------
     # MODULE 5: SCIENTIFIC BACKGROUND & METHODOLOGY
