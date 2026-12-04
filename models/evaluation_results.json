@@ -242,5 +242,92 @@
       "importance_mean": -0.00502,
       "importance_std": 0.0105
     }
-  ]
+  ],
+  "stage_stratified_metrics": [
+    {
+      "stage": "Healthy Control (DPI 0)",
+      "samples": 60,
+      "exact_pathogen_accuracy": 1.0,
+      "detection_or_specificity": 1.0,
+      "detection_metric_label": "Specificity (True Healthy Rate)"
+    },
+    {
+      "stage": "Pre-Symptomatic (DPI 1-4)",
+      "samples": 51,
+      "exact_pathogen_accuracy": 0.8824,
+      "detection_or_specificity": 0.902,
+      "detection_metric_label": "Disease Detection Recall (vs Healthy)"
+    },
+    {
+      "stage": "Early-Moderate (DPI 5-9)",
+      "samples": 70,
+      "exact_pathogen_accuracy": 1.0,
+      "detection_or_specificity": 1.0,
+      "detection_metric_label": "Disease Detection Recall (vs Healthy)"
+    },
+    {
+      "stage": "Late / Severe (DPI 10-14)",
+      "samples": 59,
+      "exact_pathogen_accuracy": 1.0,
+      "detection_or_specificity": 1.0,
+      "detection_metric_label": "Disease Detection Recall (vs Healthy)"
+    },
+    {
+      "stage": "Low DSI <= 12% (Diseased)",
+      "samples": 15,
+      "exact_pathogen_accuracy": 0.6,
+      "detection_or_specificity": 0.6667,
+      "detection_metric_label": "Disease Detection Recall (vs Healthy)"
+    }
+  ],
+  "rgb_ablation_comparison": {
+    "best_rgb_model": "RGB Logistic Regression",
+    "hsi_accuracy": 0.975,
+    "hsi_f1_macro": 0.9751872952570859,
+    "hsi_dpi_1_4_accuracy": 0.8824,
+    "hsi_dpi_1_4_detection_recall": 0.902,
+    "rgb_accuracy": 0.8958333333333334,
+    "rgb_f1_macro": 0.8953874936068266,
+    "rgb_dpi_1_4_accuracy": 0.7059,
+    "rgb_dpi_1_4_detection_recall": 0.8824,
+    "f1_macro_gain": 0.0798,
+    "early_detection_recall_gain": 0.0196,
+    "rgb_stage_stratified_metrics": [
+      {
+        "stage": "Healthy Control (DPI 0)",
+        "samples": 60,
+        "exact_pathogen_accuracy": 1.0,
+        "detection_or_specificity": 1.0,
+        "detection_metric_label": "Specificity (True Healthy Rate)"
+      },
+      {
+        "stage": "Pre-Symptomatic (DPI 1-4)",
+        "samples": 51,
+        "exact_pathogen_accuracy": 0.7059,
+        "detection_or_specificity": 0.8824,
+        "detection_metric_label": "Disease Detection Recall (vs Healthy)"
+      },
+      {
+        "stage": "Early-Moderate (DPI 5-9)",
+        "samples": 70,
+        "exact_pathogen_accuracy": 0.8857,
+        "detection_or_specificity": 1.0,
+        "detection_metric_label": "Disease Detection Recall (vs Healthy)"
+      },
+      {
+        "stage": "Late / Severe (DPI 10-14)",
+        "samples": 59,
+        "exact_pathogen_accuracy": 0.9661,
+        "detection_or_specificity": 1.0,
+        "detection_metric_label": "Disease Detection Recall (vs Healthy)"
+      },
+      {
+        "stage": "Low DSI <= 12% (Diseased)",
+        "samples": 15,
+        "exact_pathogen_accuracy": 0.3333,
+        "detection_or_specificity": 0.6,
+        "detection_metric_label": "Disease Detection Recall (vs Healthy)"
+      }
+    ]
+  }
 }

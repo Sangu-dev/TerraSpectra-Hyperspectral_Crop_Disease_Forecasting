@@ -1,0 +1,39 @@
+{
+  "experiment": "3-Band Broadband RGB vs 151-Band Hyperspectral Ablation",
+  "rgb_bands_nm": {
+    "Red": "620-680",
+    "Green": "510-580",
+    "Blue": "430-490"
+  },
+  "best_rgb_model": "RGB Logistic Regression",
+  "best_rgb_metrics": {
+    "Model": "RGB Logistic Regression",
+    "CV_F1_Mean": 0.8787131974018679,
+    "Test_Accuracy": 0.8958333333333334,
+    "Test_F1_Macro": 0.8953874936068266,
+    "Early_DPI_1_4_Detection_Recall": 0.8823529411764706
+  },
+  "all_rgb_models": [
+    {
+      "Model": "RGB Logistic Regression",
+      "CV_F1_Mean": 0.8787131974018679,
+      "Test_Accuracy": 0.8958333333333334,
+      "Test_F1_Macro": 0.8953874936068266,
+      "Early_DPI_1_4_Detection_Recall": 0.8823529411764706
+    },
+    {
+      "Model": "RGB Random Forest",
+      "CV_F1_Mean": 0.8447555602739625,
+      "Test_Accuracy": 0.875,
+      "Test_F1_Macro": 0.8730817212100634,
+      "Early_DPI_1_4_Detection_Recall": 0.9803921568627451
+    },
+    {
+      "Model": "RGB HistGradientBoosting",
+      "CV_F1_Mean": 0.8787539594810877,
+      "Test_Accuracy": 0.8708333333333333,
+      "Test_F1_Macro": 0.8706940005798511,
+      "Early_DPI_1_4_Detection_Recall": 0.9803921568627451
+    }
+  ]
+}

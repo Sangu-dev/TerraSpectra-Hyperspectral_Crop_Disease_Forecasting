@@ -1,6 +1,6 @@
 {
   "project": "TerraSpectra",
-  "training_timestamp": "2026-12-03 22:55:29",
+  "training_timestamp": "2026-12-04 23:11:26",
   "champion_classifier": "Logistic Regression",
   "champion_classifier_metrics": {
     "Model": "Logistic Regression",
@@ -8,7 +8,9 @@
     "CV_F1_Std": 0.011323076369822377,
     "Test_Accuracy": 0.975,
     "Test_F1_Macro": 0.9751872952570859,
-    "Train_Time_Sec": 0.338
+    "Test_LogLoss": 0.09651841264422518,
+    "Early_DPI_1_4_Detection_Recall": 0.9019607843137255,
+    "Train_Time_Sec": 0.173
   },
   "champion_regressor": "HistGradientBoosting Regressor",
   "champion_regressor_metrics": {
@@ -21,7 +23,25 @@
     "Test_MAE": 2.0662979180094188,
     "Test_RMSE": 2.834262319858059,
     "Test_R2": 0.9896870916861739,
-    "Train_Time_Sec": 2.234
+    "Train_Time_Sec": 1.657
+  },
+  "hgb_tuning_summary": {
+    "best_params": {
+      "min_samples_leaf": 30,
+      "max_leaf_nodes": 31,
+      "max_iter": 200,
+      "learning_rate": 0.08,
+      "l2_regularization": 0.0
+    },
+    "cv_best_f1_macro": 0.9690294641075567,
+    "calibration_method": "sigmoid"
+  },
+  "rgb_ablation_summary": {
+    "Model": "RGB Logistic Regression",
+    "CV_F1_Mean": 0.8787131974018679,
+    "Test_Accuracy": 0.8958333333333334,
+    "Test_F1_Macro": 0.8953874936068266,
+    "Early_DPI_1_4_Detection_Recall": 0.8823529411764706
   },
   "n_samples_train": 960,
   "n_samples_test": 240,
@@ -63,7 +83,9 @@
       "CV_F1_Std": 0.011323076369822377,
       "Test_Accuracy": 0.975,
       "Test_F1_Macro": 0.9751872952570859,
-      "Train_Time_Sec": 0.338
+      "Test_LogLoss": 0.09651841264422518,
+      "Early_DPI_1_4_Detection_Recall": 0.9019607843137255,
+      "Train_Time_Sec": 0.173
     },
     {
       "Model": "Decision Tree",
@@ -71,7 +93,9 @@
       "CV_F1_Std": 0.010353943487677196,
       "Test_Accuracy": 0.8875,
       "Test_F1_Macro": 0.8885808870221581,
-      "Train_Time_Sec": 0.112
+      "Test_LogLoss": 1.4429536555160958,
+      "Early_DPI_1_4_Detection_Recall": 0.8431372549019608,
+      "Train_Time_Sec": 0.064
     },
     {
       "Model": "Random Forest",
@@ -79,7 +103,9 @@
       "CV_F1_Std": 0.019889752635237318,
       "Test_Accuracy": 0.95,
       "Test_F1_Macro": 0.9506600979803947,
-      "Train_Time_Sec": 5.081
+      "Test_LogLoss": 0.20818410729318088,
+      "Early_DPI_1_4_Detection_Recall": 0.8235294117647058,
+      "Train_Time_Sec": 1.391
     },
     {
       "Model": "Support Vector Machine (RBF)",
@@ -87,7 +113,9 @@
       "CV_F1_Std": 0.01372997369736256,
       "Test_Accuracy": 0.9666666666666667,
       "Test_F1_Macro": 0.9669485006518905,
-      "Train_Time_Sec": 1.117
+      "Test_LogLoss": 0.1497843805193118,
+      "Early_DPI_1_4_Detection_Recall": 0.8823529411764706,
+      "Train_Time_Sec": 0.546
     },
     {
       "Model": "HistGradientBoosting",
@@ -95,7 +123,19 @@
       "CV_F1_Std": 0.011461418475100247,
       "Test_Accuracy": 0.9666666666666667,
       "Test_F1_Macro": 0.9666898987241729,
-      "Train_Time_Sec": 40.394
+      "Test_LogLoss": 0.18275042322238655,
+      "Early_DPI_1_4_Detection_Recall": 0.9215686274509803,
+      "Train_Time_Sec": 4.572
+    },
+    {
+      "Model": "HistGradientBoosting (Tuned & Calibrated)",
+      "CV_F1_Mean": 0.9596141840337861,
+      "CV_F1_Std": 0.003662536732345888,
+      "Test_Accuracy": 0.9708333333333333,
+      "Test_F1_Macro": 0.970985614584817,
+      "Test_LogLoss": 0.15283190618351378,
+      "Early_DPI_1_4_Detection_Recall": 0.9019607843137255,
+      "Train_Time_Sec": 12.57
     }
   ],
   "all_regressors_benchmark": [
@@ -109,7 +149,7 @@
       "Test_MAE": 2.35050930075373,
       "Test_RMSE": 3.4121874461261945,
       "Test_R2": 0.9850525595405984,
-      "Train_Time_Sec": 3.834
+      "Train_Time_Sec": 3.22
     },
     {
       "Model": "HistGradientBoosting Regressor",
@@ -121,7 +161,7 @@
       "Test_MAE": 2.0662979180094188,
       "Test_RMSE": 2.834262319858059,
       "Test_R2": 0.9896870916861739,
-      "Train_Time_Sec": 2.234
+      "Train_Time_Sec": 1.657
     }
   ]
 }
