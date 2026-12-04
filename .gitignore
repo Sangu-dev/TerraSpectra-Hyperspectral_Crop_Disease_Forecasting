@@ -35,8 +35,9 @@ share/python-wheels/
 .coverage
 htmlcov/
 
-# Streamlit runtime
-.streamlit/
+# Streamlit runtime (keep shared config.toml tracked)
+.streamlit/*
+!.streamlit/config.toml
 
 # Large model binaries / raw sensor data if needed
 # (tracked files kept minimal for git performance)
