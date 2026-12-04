@@ -13,12 +13,13 @@ if sys.platform == "win32":
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 import pandas as pd
+from src.paths import RAW_DATA_PATH
 from src.prediction import TerraSpectraInferenceEngine
 
 
 def run_demo():
     engine = TerraSpectraInferenceEngine()
-    df = pd.read_csv("dataset/raw/wheat_hyperspectral_signatures.csv")
+    df = pd.read_csv(RAW_DATA_PATH)
     bands = [c for c in df.columns if c.startswith("band_")]
 
     test_indices = [

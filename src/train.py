@@ -43,6 +43,7 @@ from sklearn.tree import DecisionTreeClassifier
 
 from src.data_loader import HyperspectralDataLoader
 from src.feature_extraction import HyperspectralFeatureExtractor, get_feature_names
+from src.paths import MODELS_DIR, PROCESSED_DIR, RAW_DATA_PATH, RAW_METADATA_PATH
 from src.preprocessing import SpectralPreprocessor, split_and_partition_data
 
 
@@ -79,10 +80,10 @@ def compute_early_detection_recall(
 
 
 def train_and_benchmark_models(
-    data_path: str = "dataset/raw/wheat_hyperspectral_signatures.csv",
-    metadata_path: str = "dataset/raw/metadata.json",
-    models_dir: str = "models",
-    processed_dir: str = "dataset/processed",
+    data_path: str = str(RAW_DATA_PATH),
+    metadata_path: str = str(RAW_METADATA_PATH),
+    models_dir: str = str(MODELS_DIR),
+    processed_dir: str = str(PROCESSED_DIR),
     random_state: int = 42,
 ) -> Dict[str, Any]:
     """Execute complete training, benchmarking, and model serialization workflow.

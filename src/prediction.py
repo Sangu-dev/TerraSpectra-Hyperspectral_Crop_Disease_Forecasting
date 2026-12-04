@@ -21,6 +21,7 @@ from src.feature_extraction import (
     compute_vegetation_indices,
     get_feature_names,
 )
+from src.paths import MODELS_DIR
 from src.preprocessing import SpectralPreprocessor
 
 
@@ -31,7 +32,7 @@ class TerraSpectraInferenceEngine:
     HEALTHY_DSI_CONFLICT_THRESHOLD = 12.0
     HEALTHY_DSI_CLAMP_THRESHOLD = 10.0
 
-    def __init__(self, models_dir: str = "models"):
+    def __init__(self, models_dir: str = str(MODELS_DIR)):
         """Initialize engine and load serialized model artifacts.
 
         Args:

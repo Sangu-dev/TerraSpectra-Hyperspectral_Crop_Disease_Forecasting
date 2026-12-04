@@ -12,6 +12,8 @@ import numpy as np
 import pandas as pd
 from scipy.interpolate import interp1d
 
+from src.paths import RAW_DATA_PATH, RAW_METADATA_PATH
+
 try:
     import spectral.io.envi as envi
 except ImportError:  # pragma: no cover - optional runtime guard
@@ -423,8 +425,8 @@ class HyperspectralDataLoader:
 
 
 def load_raw_dataset(
-    data_path: str = "dataset/raw/wheat_hyperspectral_signatures.csv",
-    metadata_path: str = "dataset/raw/metadata.json",
+    data_path: str = str(RAW_DATA_PATH),
+    metadata_path: str = str(RAW_METADATA_PATH),
 ) -> Tuple[pd.DataFrame, np.ndarray, List[str], Dict]:
     """Convenience helper to load raw dataset and validation report."""
     loader = HyperspectralDataLoader(data_path, metadata_path)

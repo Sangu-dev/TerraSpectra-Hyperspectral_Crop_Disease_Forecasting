@@ -12,8 +12,15 @@ and leaf blight (Bipolaris sorokiniana / Fusarium).
 
 import json
 import os
+import sys
 import numpy as np
 import pandas as pd
+
+# Ensure root directory is in sys.path when executed directly
+if __package__ is None or __package__ == "":
+    sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
+
+from src.paths import RAW_DATA_DIR
 
 
 def generate_healthy_spectrum(wavelengths: np.ndarray, rng: np.random.Generator) -> np.ndarray:
@@ -115,7 +122,7 @@ def simulate_leaf_blight(
     return np.clip(mod + rng.normal(0, 0.006, size=len(wavelengths)), 0.01, 0.85)
 
 
-def build_dataset(output_dir: str = "dataset/raw", random_state: int = 42) -> None:
+def build_dataset(output_dir: str = str(RAW_DATA_DIR), random_state: int = 42) -> None:
     """Construct full calibrated benchmark dataset."""
     os.makedirs(output_dir, exist_ok=True)
     rng = np.random.default_rng(random_state)

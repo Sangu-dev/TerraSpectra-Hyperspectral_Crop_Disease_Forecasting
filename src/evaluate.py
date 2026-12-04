@@ -33,6 +33,7 @@ from sklearn.metrics import (
 from sklearn.preprocessing import label_binarize
 
 from src.data_loader import HyperspectralDataLoader
+from src.paths import FIGURES_DIR, MODELS_DIR, PROCESSED_DIR, RAW_DATA_PATH
 from src.preprocessing import savitzky_golay_smooth
 
 
@@ -331,10 +332,10 @@ def plot_hsi_vs_rgb_comparison(comparison: Dict[str, Any], save_path: str) -> No
 
 
 def evaluate_system(
-    data_path: str = "dataset/raw/wheat_hyperspectral_signatures.csv",
-    processed_dir: str = "dataset/processed",
-    models_dir: str = "models",
-    figures_dir: str = "reports/figures",
+    data_path: str = str(RAW_DATA_PATH),
+    processed_dir: str = str(PROCESSED_DIR),
+    models_dir: str = str(MODELS_DIR),
+    figures_dir: str = str(FIGURES_DIR),
 ) -> Dict[str, Any]:
     """Execute complete diagnostic evaluation and figure generation workflow."""
     os.makedirs(figures_dir, exist_ok=True)
