@@ -19,6 +19,7 @@ import pandas as pd
 if __package__ is None or __package__ == "":
     sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
+from sklearn.calibration import CalibratedClassifierCV
 from sklearn.ensemble import (
     HistGradientBoostingClassifier,
     HistGradientBoostingRegressor,
@@ -29,11 +30,12 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
     accuracy_score,
     f1_score,
+    log_loss,
     mean_absolute_error,
     mean_squared_error,
     r2_score,
 )
-from sklearn.model_selection import KFold, StratifiedKFold, cross_val_score, cross_validate
+from sklearn.model_selection import KFold, RandomizedSearchCV, StratifiedKFold, cross_val_score, cross_validate
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVC
@@ -42,6 +44,38 @@ from sklearn.tree import DecisionTreeClassifier
 from src.data_loader import HyperspectralDataLoader
 from src.feature_extraction import HyperspectralFeatureExtractor, get_feature_names
 from src.preprocessing import SpectralPreprocessor, split_and_partition_data
+
+
+def extract_rgb_equivalent_features(spectra: np.ndarray, wavelengths: np.ndarray) -> np.ndarray:
+    """Simulate a 3-band broadband RGB camera by integrating VNIR reflectance across Blue, Green, and Red bands.
+
+    Bands:
+      - Blue:  430-490 nm (~460 nm)
+      - Green: 510-580 nm (~550 nm)
+      - Red:   620-680 nm (~650 nm)
+    """
+    blue_mask = (wavelengths >= 430) & (wavelengths <= 490)
+    green_mask = (wavelengths >= 510) & (wavelengths <= 580)
+    red_mask = (wavelengths >= 620) & (wavelengths <= 680)
+
+    if not (np.any(blue_mask) and np.any(green_mask) and np.any(red_mask)):
+        raise ValueError("Wavelength grid must span Blue (430-490 nm), Green (510-580 nm), and Red (620-680 nm).")
+
+    rgb_blue = np.mean(spectra[:, blue_mask], axis=1)
+    rgb_green = np.mean(spectra[:, green_mask], axis=1)
+    rgb_red = np.mean(spectra[:, red_mask], axis=1)
+    return np.column_stack([rgb_red, rgb_green, rgb_blue])
+
+
+def compute_early_detection_recall(
+    y_true: np.ndarray, y_pred: np.ndarray, y_dpi: np.ndarray, y_dsi: np.ndarray
+) -> float:
+    """Compute fraction of pre-symptomatic diseased samples (DPI 1-4 or DSI <= 12%) detected as non-Healthy."""
+    pre_symptomatic_diseased = (y_true != "Healthy") & ((y_dpi >= 1) & (y_dpi <= 4) | (y_dsi <= 12.0))
+    if not np.any(pre_symptomatic_diseased):
+        return 0.0
+    detected = y_pred[pre_symptomatic_diseased] != "Healthy"
+    return float(np.mean(detected))
 
 
 def train_and_benchmark_models(
@@ -80,6 +114,10 @@ def train_and_benchmark_models(
     y_dsi_test = splits["y_dsi_test"]
     y_risk_train = splits["y_risk_train"]
     y_risk_test = splits["y_risk_test"]
+    y_dpi_train = splits["y_dpi_train"]
+    y_dpi_test = splits["y_dpi_test"]
+    y_stage_train = splits["y_stage_train"]
+    y_stage_test = splits["y_stage_test"]
     print(f"[2/7] Stratified split: {len(X_train_raw)} train samples, {len(X_test_raw)} test samples.")
 
     # 3. Fit spectral denoiser strictly on train partition (keeps physical [1e-6, 1.0] reflectance for VIs)
@@ -108,21 +146,48 @@ def train_and_benchmark_models(
     print(f"[4/7] Feature extraction completed: {X_train_feats.shape[1]} engineered features (VIs + PCA).")
     print(f"      Top 5 diagnostic bands: {feature_extractor.top_band_wavelengths[:5]} nm")
 
-    # Save processed tabular datasets
+    # Save processed tabular datasets (including DPI & severity stage for stratified evaluation)
     train_df = pd.DataFrame(X_train_feats, columns=feature_names)
     train_df["condition"] = y_class_train
     train_df["disease_severity_index"] = y_dsi_train
     train_df["pre_symptomatic_risk"] = y_risk_train
+    train_df["dpi"] = y_dpi_train
+    train_df["severity_stage"] = y_stage_train
     train_df.to_csv(os.path.join(processed_dir, "train_features.csv"), index=False)
 
     test_df = pd.DataFrame(X_test_feats, columns=feature_names)
     test_df["condition"] = y_class_test
     test_df["disease_severity_index"] = y_dsi_test
     test_df["pre_symptomatic_risk"] = y_risk_test
+    test_df["dpi"] = y_dpi_test
+    test_df["severity_stage"] = y_stage_test
     test_df.to_csv(os.path.join(processed_dir, "test_features.csv"), index=False)
     print(f"      Saved processed train and test sets to {processed_dir}/")
 
-    # 5. Define candidate classification algorithms (wrap scale-sensitive models in StandardScaler Pipeline)
+    # 5. Define candidate classification algorithms & tune/calibrate HistGradientBoosting
+    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=random_state)
+
+    hgb_param_dist = {
+        "learning_rate": [0.03, 0.05, 0.08, 0.1, 0.15],
+        "max_iter": [100, 150, 200],
+        "max_leaf_nodes": [15, 31, 63],
+        "min_samples_leaf": [10, 20, 30],
+        "l2_regularization": [0.0, 0.1, 1.0],
+    }
+    hgb_search = RandomizedSearchCV(
+        HistGradientBoostingClassifier(random_state=random_state),
+        param_distributions=hgb_param_dist,
+        n_iter=8,
+        cv=cv,
+        scoring="f1_macro",
+        random_state=random_state,
+        n_jobs=1,
+    )
+    hgb_search.fit(X_train_feats, y_class_train)
+    best_hgb_params = hgb_search.best_params_
+    tuned_hgb = HistGradientBoostingClassifier(**best_hgb_params, random_state=random_state)
+    calibrated_hgb = CalibratedClassifierCV(tuned_hgb, method="sigmoid", cv=3)
+
     classifiers = {
         "Logistic Regression": Pipeline([
             ("scaler", StandardScaler()),
@@ -135,11 +200,11 @@ def train_and_benchmark_models(
             ("clf", SVC(kernel="rbf", C=10.0, gamma="scale", probability=True, random_state=random_state)),
         ]),
         "HistGradientBoosting": HistGradientBoostingClassifier(max_iter=100, random_state=random_state),
+        "HistGradientBoosting (Tuned & Calibrated)": calibrated_hgb,
     }
 
     # 6. Train and benchmark classifiers with 5-fold CV
     print("\n[5/7] Benchmarking Disease Classification Models (5-Fold Stratified CV)...")
-    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=random_state)
     classifier_results = []
     trained_classifiers = {}
 
@@ -150,8 +215,11 @@ def train_and_benchmark_models(
         fit_time = time.time() - t0
 
         y_pred = clf.predict(X_test_feats)
+        y_prob = clf.predict_proba(X_test_feats)
         test_acc = accuracy_score(y_class_test, y_pred)
         test_f1 = f1_score(y_class_test, y_pred, average="macro")
+        test_logloss = log_loss(y_class_test, y_prob, labels=clf.classes_)
+        early_recall = compute_early_detection_recall(y_class_test, y_pred, y_dpi_test, y_dsi_test)
 
         trained_classifiers[name] = clf
         classifier_results.append({
@@ -160,9 +228,14 @@ def train_and_benchmark_models(
             "CV_F1_Std": float(np.std(cv_scores)),
             "Test_Accuracy": float(test_acc),
             "Test_F1_Macro": float(test_f1),
+            "Test_LogLoss": float(test_logloss),
+            "Early_DPI_1_4_Detection_Recall": float(early_recall),
             "Train_Time_Sec": round(fit_time, 3),
         })
-        print(f"  -> {name:<30} | CV F1: {np.mean(cv_scores):.4f} (+/- {np.std(cv_scores):.4f}) | Test F1: {test_f1:.4f} | Acc: {test_acc:.4f}")
+        print(
+            f"  -> {name:<42} | CV F1: {np.mean(cv_scores):.4f} (+/- {np.std(cv_scores):.4f}) | "
+            f"Test F1: {test_f1:.4f} | Acc: {test_acc:.4f} | Early Det: {early_recall:.4f}"
+        )
 
     clf_summary_df = pd.DataFrame(classifier_results).sort_values(by="Test_F1_Macro", ascending=False)
 
@@ -226,8 +299,70 @@ def train_and_benchmark_models(
     best_regressor = trained_regressors[best_reg_name]
     print(f"Champion Severity Regressor Selected: {best_reg_name} (R2: {reg_summary_df.iloc[0]['Test_R2']:.4f})")
 
-    # 8. Serialize artifacts to models/
-    print("\n[7/7] Serializing models, transformers, and experimental configuration...")
+    # 8. Train 3-Band RGB-Equivalent Baseline (Ablation Study -> models/rgb_experiment/)
+    print("\n[7/8] Running 3-Band RGB-Equivalent Baseline Ablation Experiment...")
+    rgb_dir = os.path.join(models_dir, "rgb_experiment")
+    os.makedirs(rgb_dir, exist_ok=True)
+
+    X_train_rgb = extract_rgb_equivalent_features(X_train_raw, wavelengths)
+    X_test_rgb = extract_rgb_equivalent_features(X_test_raw, wavelengths)
+
+    rgb_candidates = {
+        "RGB Logistic Regression": Pipeline([
+            ("scaler", StandardScaler()),
+            ("clf", LogisticRegression(max_iter=1000, random_state=random_state)),
+        ]),
+        "RGB Random Forest": RandomForestClassifier(n_estimators=100, max_depth=10, random_state=random_state),
+        "RGB HistGradientBoosting": HistGradientBoostingClassifier(max_iter=100, random_state=random_state),
+    }
+
+    rgb_results = []
+    trained_rgb = {}
+    for rgb_name, rgb_clf in rgb_candidates.items():
+        rgb_cv = cross_val_score(rgb_clf, X_train_rgb, y_class_train, cv=cv, scoring="f1_macro")
+        rgb_clf.fit(X_train_rgb, y_class_train)
+        rgb_pred = rgb_clf.predict(X_test_rgb)
+        rgb_acc = accuracy_score(y_class_test, rgb_pred)
+        rgb_f1 = f1_score(y_class_test, rgb_pred, average="macro")
+        rgb_early = compute_early_detection_recall(y_class_test, rgb_pred, y_dpi_test, y_dsi_test)
+
+        trained_rgb[rgb_name] = rgb_clf
+        rgb_results.append({
+            "Model": rgb_name,
+            "CV_F1_Mean": float(np.mean(rgb_cv)),
+            "Test_Accuracy": float(rgb_acc),
+            "Test_F1_Macro": float(rgb_f1),
+            "Early_DPI_1_4_Detection_Recall": float(rgb_early),
+        })
+        print(f"  -> {rgb_name:<28} | Test F1: {rgb_f1:.4f} | Acc: {rgb_acc:.4f} | Early Det: {rgb_early:.4f}")
+
+    rgb_summary_df = pd.DataFrame(rgb_results).sort_values(by="Test_F1_Macro", ascending=False)
+    best_rgb_name = rgb_summary_df.iloc[0]["Model"]
+    best_rgb_clf = trained_rgb[best_rgb_name]
+    best_rgb_pred = best_rgb_clf.predict(X_test_rgb)
+
+    joblib.dump(best_rgb_clf, os.path.join(rgb_dir, "rgb_classifier.joblib"))
+    rgb_pred_df = pd.DataFrame({
+        "condition": y_class_test,
+        "predicted_condition": best_rgb_pred,
+        "dpi": y_dpi_test,
+        "disease_severity_index": y_dsi_test,
+        "pre_symptomatic_risk": y_risk_test,
+    })
+    rgb_pred_df.to_csv(os.path.join(rgb_dir, "rgb_test_predictions.csv"), index=False)
+
+    rgb_meta = {
+        "experiment": "3-Band Broadband RGB vs 151-Band Hyperspectral Ablation",
+        "rgb_bands_nm": {"Red": "620-680", "Green": "510-580", "Blue": "430-490"},
+        "best_rgb_model": best_rgb_name,
+        "best_rgb_metrics": rgb_summary_df.iloc[0].to_dict(),
+        "all_rgb_models": rgb_results,
+    }
+    with open(os.path.join(rgb_dir, "rgb_benchmark.json"), "w", encoding="utf-8") as f:
+        json.dump(rgb_meta, f, indent=2)
+
+    # 9. Serialize artifacts to models/
+    print("\n[8/8] Serializing models, transformers, and experimental configuration...")
     joblib.dump(best_classifier, os.path.join(models_dir, "best_disease_classifier.joblib"))
     joblib.dump(best_regressor, os.path.join(models_dir, "severity_forecaster.joblib"))
     joblib.dump(preprocessor, os.path.join(models_dir, "spectral_preprocessor.joblib"))
@@ -243,6 +378,12 @@ def train_and_benchmark_models(
         "champion_classifier_metrics": clf_summary_df.iloc[0].to_dict(),
         "champion_regressor": best_reg_name,
         "champion_regressor_metrics": reg_summary_df.iloc[0].to_dict(),
+        "hgb_tuning_summary": {
+            "best_params": best_hgb_params,
+            "cv_best_f1_macro": float(hgb_search.best_score_),
+            "calibration_method": "sigmoid",
+        },
+        "rgb_ablation_summary": rgb_meta["best_rgb_metrics"],
         "n_samples_train": len(X_train_raw),
         "n_samples_test": len(X_test_raw),
         "n_features_engineered": X_train_feats.shape[1],

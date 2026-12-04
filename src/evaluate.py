@@ -20,8 +20,10 @@ if __package__ is None or __package__ == "":
 
 from sklearn.inspection import permutation_importance
 from sklearn.metrics import (
+    accuracy_score,
     classification_report,
     confusion_matrix,
+    f1_score,
     mean_absolute_error,
     mean_squared_error,
     r2_score,
@@ -249,6 +251,85 @@ def plot_permutation_importance(
     print(f"  [Saved Figure] Permutation importance -> {save_path}")
 
 
+def compute_stage_stratified_metrics(
+    y_true: np.ndarray, y_pred: np.ndarray, y_dpi: np.ndarray, y_dsi: np.ndarray
+) -> List[Dict[str, Any]]:
+    """Compute disease identification metrics stratified across infection lifecycle stages."""
+    stage_masks = [
+        ("Healthy Control (DPI 0)", y_true == "Healthy"),
+        ("Pre-Symptomatic (DPI 1-4)", (y_true != "Healthy") & (y_dpi >= 1) & (y_dpi <= 4)),
+        ("Early-Moderate (DPI 5-9)", (y_true != "Healthy") & (y_dpi >= 5) & (y_dpi <= 9)),
+        ("Late / Severe (DPI 10-14)", (y_true != "Healthy") & (y_dpi >= 10)),
+        ("Low DSI <= 12% (Diseased)", (y_true != "Healthy") & (y_dsi <= 12.0)),
+    ]
+
+    records = []
+    for stage_name, mask in stage_masks:
+        count = int(np.sum(mask))
+        if count == 0:
+            continue
+        yt = y_true[mask]
+        yp = y_pred[mask]
+        exact_acc = float(accuracy_score(yt, yp))
+        if "Healthy Control" in stage_name:
+            non_healthy_recall = float(np.mean(yp == "Healthy"))
+            metric_label = "Specificity (True Healthy Rate)"
+        else:
+            non_healthy_recall = float(np.mean(yp != "Healthy"))
+            metric_label = "Disease Detection Recall (vs Healthy)"
+        records.append({
+            "stage": stage_name,
+            "samples": count,
+            "exact_pathogen_accuracy": round(exact_acc, 4),
+            "detection_or_specificity": round(non_healthy_recall, 4),
+            "detection_metric_label": metric_label,
+        })
+    return records
+
+
+def plot_hsi_vs_rgb_comparison(comparison: Dict[str, Any], save_path: str) -> None:
+    """Plot side-by-side comparison of 151-band HSI vs 3-band RGB baseline."""
+    labels = [
+        "Overall\nAccuracy",
+        "Overall\nMacro F1",
+        "DPI 1-4\nPathogen Acc",
+        "DPI 1-4 Early\nDetection Recall",
+    ]
+    hsi_vals = [
+        comparison["hsi_accuracy"],
+        comparison["hsi_f1_macro"],
+        comparison["hsi_dpi_1_4_accuracy"],
+        comparison["hsi_dpi_1_4_detection_recall"],
+    ]
+    rgb_vals = [
+        comparison["rgb_accuracy"],
+        comparison["rgb_f1_macro"],
+        comparison["rgb_dpi_1_4_accuracy"],
+        comparison["rgb_dpi_1_4_detection_recall"],
+    ]
+
+    x = np.arange(len(labels))
+    width = 0.35
+
+    plt.figure(figsize=(9, 5.2), dpi=300)
+    bars_hsi = plt.bar(x - width / 2, [v * 100 for v in hsi_vals], width, label="TerraSpectra HSI (151 Bands)", color="#2e7d32")
+    bars_rgb = plt.bar(x + width / 2, [v * 100 for v in rgb_vals], width, label="3-Band RGB Baseline", color="#90a4ae")
+
+    for bar in list(bars_hsi) + list(bars_rgb):
+        h = bar.get_height()
+        plt.text(bar.get_x() + bar.get_width() / 2, h + 1.2, f"{h:.1f}%", ha="center", va="bottom", fontsize=8.5, fontweight="bold")
+
+    plt.title("Hyperspectral (151-Band) vs. Broadband RGB (3-Band) Ablation", fontsize=12.5, fontweight="bold", pad=12)
+    plt.ylabel("Score (%)", fontsize=10, fontweight="bold")
+    plt.xticks(x, labels, fontsize=9.5, fontweight="bold")
+    plt.ylim(0, 112)
+    plt.legend(loc="lower right", frameon=True, facecolor="white", framealpha=0.92)
+    plt.tight_layout()
+    plt.savefig(save_path)
+    plt.close()
+    print(f"  [Saved Figure] HSI vs RGB ablation chart -> {save_path}")
+
+
 def evaluate_system(
     data_path: str = "dataset/raw/wheat_hyperspectral_signatures.csv",
     processed_dir: str = "dataset/processed",
@@ -277,10 +358,12 @@ def evaluate_system(
 
     # 3. Load processed test data and models
     test_df = pd.read_csv(os.path.join(processed_dir, "test_features.csv"))
-    feature_cols = [c for c in test_df.columns if c not in ["condition", "disease_severity_index", "pre_symptomatic_risk"]]
+    metadata_cols = ["condition", "disease_severity_index", "pre_symptomatic_risk", "dpi", "severity_stage"]
+    feature_cols = [c for c in test_df.columns if c not in metadata_cols]
     X_test_feats = test_df[feature_cols].values
     y_test_class = test_df["condition"].values
     y_test_dsi = test_df["disease_severity_index"].values
+    y_test_dpi = test_df["dpi"].values if "dpi" in test_df.columns else np.zeros(len(test_df), dtype=int)
 
     classifier = joblib.load(os.path.join(models_dir, "best_disease_classifier.joblib"))
     regressor = joblib.load(os.path.join(models_dir, "severity_forecaster.joblib"))
@@ -361,12 +444,90 @@ def evaluate_system(
     for rec in clf_perm_records[:5]:
         print(f"  {rec['feature']:<20} | F1 Drop: {rec['importance_mean']:.4f} (+/- {rec['importance_std']:.4f})")
 
+    # 7. Stratified Lifecycle Stage Evaluation (Healthy vs Pre-Symptomatic DPI 1-4 vs Symptomatic)
+    stage_metrics = compute_stage_stratified_metrics(y_test_class, y_pred_class, y_test_dpi, y_test_dsi)
+    print("\n--- LIFECYCLE STAGE STRATIFIED PERFORMANCE (HSI) ---")
+    for sm in stage_metrics:
+        print(
+            f"  {sm['stage']:<28} (n={sm['samples']:>3}) | Pathogen Acc: {sm['exact_pathogen_accuracy']:.4f} | "
+            f"{sm['detection_metric_label']}: {sm['detection_or_specificity']:.4f}"
+        )
+
+    # 8. RGB 3-Band Ablation Evaluation & Figures (reports/figures/rgb_experiment/)
+    rgb_ablation_comparison: Dict[str, Any] = {}
+    rgb_pred_path = os.path.join(models_dir, "rgb_experiment", "rgb_test_predictions.csv")
+    rgb_bench_path = os.path.join(models_dir, "rgb_experiment", "rgb_benchmark.json")
+    if os.path.exists(rgb_pred_path):
+        rgb_fig_dir = os.path.join(figures_dir, "rgb_experiment")
+        os.makedirs(rgb_fig_dir, exist_ok=True)
+        rgb_df = pd.read_csv(rgb_pred_path)
+        y_rgb_true = rgb_df["condition"].values
+        y_rgb_pred = rgb_df["predicted_condition"].values
+        y_rgb_dpi = rgb_df["dpi"].values
+        y_rgb_dsi = rgb_df["disease_severity_index"].values
+
+        rgb_stage_metrics = compute_stage_stratified_metrics(y_rgb_true, y_rgb_pred, y_rgb_dpi, y_rgb_dsi)
+        plot_confusion_matrix_heatmap(
+            y_rgb_true,
+            y_rgb_pred,
+            classes,
+            os.path.join(rgb_fig_dir, "rgb_confusion_matrix.png"),
+        )
+
+        hsi_dpi14 = next((s for s in stage_metrics if "DPI 1-4" in s["stage"]), None)
+        rgb_dpi14 = next((s for s in rgb_stage_metrics if "DPI 1-4" in s["stage"]), None)
+
+        hsi_acc = float(accuracy_score(y_test_class, y_pred_class))
+        hsi_f1 = float(f1_score(y_test_class, y_pred_class, average="macro"))
+        rgb_acc = float(accuracy_score(y_rgb_true, y_rgb_pred))
+        rgb_f1 = float(f1_score(y_rgb_true, y_rgb_pred, average="macro"))
+
+        best_rgb_name = "3-Band RGB Baseline"
+        if os.path.exists(rgb_bench_path):
+            with open(rgb_bench_path, "r", encoding="utf-8") as f:
+                best_rgb_name = json.load(f).get("best_rgb_model", best_rgb_name)
+
+        rgb_ablation_comparison = {
+            "best_rgb_model": best_rgb_name,
+            "hsi_accuracy": hsi_acc,
+            "hsi_f1_macro": hsi_f1,
+            "hsi_dpi_1_4_accuracy": hsi_dpi14["exact_pathogen_accuracy"] if hsi_dpi14 else 0.0,
+            "hsi_dpi_1_4_detection_recall": hsi_dpi14["detection_or_specificity"] if hsi_dpi14 else 0.0,
+            "rgb_accuracy": rgb_acc,
+            "rgb_f1_macro": rgb_f1,
+            "rgb_dpi_1_4_accuracy": rgb_dpi14["exact_pathogen_accuracy"] if rgb_dpi14 else 0.0,
+            "rgb_dpi_1_4_detection_recall": rgb_dpi14["detection_or_specificity"] if rgb_dpi14 else 0.0,
+            "f1_macro_gain": round(hsi_f1 - rgb_f1, 4),
+            "early_detection_recall_gain": round(
+                (hsi_dpi14["detection_or_specificity"] if hsi_dpi14 else 0.0)
+                - (rgb_dpi14["detection_or_specificity"] if rgb_dpi14 else 0.0),
+                4,
+            ),
+            "rgb_stage_stratified_metrics": rgb_stage_metrics,
+        }
+        plot_hsi_vs_rgb_comparison(
+            rgb_ablation_comparison,
+            os.path.join(rgb_fig_dir, "hsi_vs_rgb_comparison.png"),
+        )
+        print("\n--- HSI vs. 3-BAND RGB ABLATION ---")
+        print(
+            f"  HSI Macro F1: {hsi_f1:.4f} vs RGB ({best_rgb_name}) Macro F1: {rgb_f1:.4f} "
+            f"(+{rgb_ablation_comparison['f1_macro_gain']*100:.1f} pp)"
+        )
+        print(
+            f"  DPI 1-4 Detection Recall: HSI {rgb_ablation_comparison['hsi_dpi_1_4_detection_recall']:.4f} vs "
+            f"RGB {rgb_ablation_comparison['rgb_dpi_1_4_detection_recall']:.4f} "
+            f"(+{rgb_ablation_comparison['early_detection_recall_gain']*100:.1f} pp)"
+        )
+
     results = {
         "classification_metrics": clf_report,
         "auc_per_class": auc_scores,
         "regression_metrics": {"mae": float(mae), "rmse": float(rmse), "r2": float(r2)},
         "permutation_importance_classifier": clf_perm_records,
         "permutation_importance_regressor": reg_perm_records,
+        "stage_stratified_metrics": stage_metrics,
+        "rgb_ablation_comparison": rgb_ablation_comparison,
     }
 
     results_path = os.path.join(models_dir, "evaluation_results.json")

@@ -199,6 +199,16 @@ def split_and_partition_data(
     y_dsi = np.array(df["disease_severity_index"].to_numpy(), dtype=np.float64)
     y_risk = np.array(df["pre_symptomatic_risk"].to_numpy(), dtype=str)
     sample_ids = np.array(df["sample_id"].to_numpy(), dtype=str)
+    y_dpi = (
+        np.array(df["dpi"].to_numpy(), dtype=np.int64)
+        if "dpi" in df.columns
+        else np.zeros(len(df), dtype=np.int64)
+    )
+    y_stage = (
+        np.array(df["severity_stage"].to_numpy(), dtype=str)
+        if "severity_stage" in df.columns
+        else np.array(["Unknown"] * len(df), dtype=str)
+    )
 
     indices = np.arange(len(df))
     train_idx, test_idx = train_test_split(
@@ -216,6 +226,10 @@ def split_and_partition_data(
         "y_dsi_test": y_dsi[test_idx],
         "y_risk_train": y_risk[train_idx],
         "y_risk_test": y_risk[test_idx],
+        "y_dpi_train": y_dpi[train_idx],
+        "y_dpi_test": y_dpi[test_idx],
+        "y_stage_train": y_stage[train_idx],
+        "y_stage_test": y_stage[test_idx],
         "sample_ids_train": sample_ids[train_idx],
         "sample_ids_test": sample_ids[test_idx],
     }
