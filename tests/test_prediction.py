@@ -167,3 +167,33 @@ def test_batch_prediction_missing_columns_raises_error(engine):
     with pytest.raises(ValueError, match="missing .* required band columns"):
         engine.predict_batch(df)
 
+
+def test_sensor_adapter_resampling_and_scaling_single_and_batch(engine, tmp_path):
+    df = pd.read_csv("dataset/raw/wheat_hyperspectral_signatures.csv")
+    base_spec = df.iloc[0][engine.band_columns].to_numpy(dtype=np.float64)
+
+    # Upsample to 2nm (301 bands) and convert to 0-100% reflectance
+    wl_2nm = np.arange(400, 1002, 2, dtype=np.float64)
+    spec_2nm_pct = np.interp(wl_2nm, engine.wavelengths, base_spec) * 100.0
+
+    res = engine.predict_single_spectrum(spec_2nm_pct, source_wavelengths=wl_2nm, reflectance_scale="auto")
+    assert res["predicted_condition"] == "Healthy"
+    assert res["adapter_metadata"]["resampled"] is True
+    assert res["adapter_metadata"]["scale_factor_applied"] == 100.0
+
+    # Batch on 5nm DN (0-10000) CSV DataFrame
+    wl_5nm = np.arange(400, 1005, 5, dtype=np.float64)
+    spec_5nm_dn = np.interp(wl_5nm, engine.wavelengths, base_spec) * 10000.0
+    batch_5nm = pd.DataFrame([{f"band_{int(w)}": float(v) for w, v in zip(wl_5nm, spec_5nm_dn)}])
+    batch_out = engine.predict_batch(batch_5nm, reflectance_scale="auto")
+    assert batch_out.loc[0, "validation_status"] == "VALID"
+    assert batch_out.loc[0, "predicted_condition"] == "Healthy"
+
+    # End-to-end predict_from_file on .npy
+    npy_path = tmp_path / "sensor_samples.npy"
+    np.save(npy_path, np.vstack([spec_5nm_dn, spec_5nm_dn]))
+    file_df, ingest_meta = engine.predict_from_file(str(npy_path), source_wavelengths=wl_5nm)
+    assert len(file_df) == 2
+    assert ingest_meta["resampled"] is True
+    assert (file_df["predicted_condition"] == "Healthy").all()
+
