@@ -10,6 +10,12 @@ import joblib
 import numpy as np
 import pandas as pd
 
+from src.data_loader import (
+    load_hyperspectral_file,
+    normalize_reflectance_scale,
+    parse_band_columns,
+    resample_spectra_to_grid,
+)
 from src.feature_extraction import (
     HyperspectralFeatureExtractor,
     compute_vegetation_indices,
@@ -222,44 +228,80 @@ class TerraSpectraInferenceEngine:
             "biophysical_summary": summary,
         }
 
-    def explain_single_spectrum(self, spectrum: Union[np.ndarray, List[float]], top_k: int = 8) -> Dict[str, Any]:
-        """Return per-sample local feature attributions and spectral residuals for a single spectrum."""
+    def _adapt_single_spectrum(
+        self,
+        spectrum: Union[np.ndarray, List[float]],
+        source_wavelengths: Optional[Union[np.ndarray, List[float]]] = None,
+        reflectance_scale: str = "auto",
+    ) -> Tuple[np.ndarray, Dict[str, Any]]:
+        """Validate, unit-scale, and optionally resample a single spectrum onto the trained VNIR grid."""
         spectrum_arr = np.asarray(spectrum, dtype=np.float64).reshape(1, -1)
-        expected_bands = len(self.wavelengths)
-        if spectrum_arr.shape[1] != expected_bands:
-            raise ValueError(f"Input spectrum has {spectrum_arr.shape[1]} bands; expected {expected_bands} bands.")
+        source_bands = int(spectrum_arr.shape[1])
+
         if np.isnan(spectrum_arr).any() or np.isinf(spectrum_arr).any():
             raise ValueError("Input spectrum contains NaN or infinite values.")
-        if np.any(spectrum_arr < 0.0) or np.any(spectrum_arr > 1.0):
+
+        if source_wavelengths is None and source_bands != len(self.wavelengths):
+            raise ValueError(
+                f"Input spectrum has {source_bands} bands; expected {len(self.wavelengths)} bands "
+                "(or provide source_wavelengths for resampling)."
+            )
+
+        scaled_arr, scale_factor = normalize_reflectance_scale(spectrum_arr, scale_mode=reflectance_scale)
+        if np.any(scaled_arr < 0.0) or np.any(scaled_arr > 1.0):
             raise ValueError("Reflectance values must be bounded between 0.0 and 1.0.")
 
+        resampled = False
+        if source_wavelengths is not None:
+            src_wl = np.asarray(source_wavelengths, dtype=np.float64).ravel()
+            if len(src_wl) != len(self.wavelengths) or not np.allclose(src_wl, self.wavelengths, atol=1e-6):
+                scaled_arr = resample_spectra_to_grid(scaled_arr, src_wl, self.wavelengths)
+                scaled_arr = np.clip(scaled_arr, 0.0, 1.0)
+                resampled = True
+
+        adapter_meta = {
+            "source_bands": source_bands,
+            "target_bands": len(self.wavelengths),
+            "scale_factor_applied": float(scale_factor),
+            "resampled": resampled,
+        }
+        return scaled_arr, adapter_meta
+
+    def explain_single_spectrum(
+        self,
+        spectrum: Union[np.ndarray, List[float]],
+        top_k: int = 8,
+        source_wavelengths: Optional[Union[np.ndarray, List[float]]] = None,
+        reflectance_scale: str = "auto",
+    ) -> Dict[str, Any]:
+        """Return per-sample local feature attributions and spectral residuals for a single spectrum."""
+        spectrum_arr, _ = self._adapt_single_spectrum(
+            spectrum, source_wavelengths=source_wavelengths, reflectance_scale=reflectance_scale
+        )
         spectra_proc, X_feats = self._preprocess_and_extract(spectrum_arr)
         pred_class = self.classifier.predict(X_feats)[0]
         confidence = float(np.max(self.classifier.predict_proba(X_feats)[0]))
         return self._compute_local_explanation(spectra_proc, X_feats, pred_class, confidence, top_k=top_k)
 
-    def predict_single_spectrum(self, spectrum: Union[np.ndarray, List[float]]) -> Dict[str, Any]:
-        """Run complete inference on a single 151-band hyperspectral reflectance signature.
+    def predict_single_spectrum(
+        self,
+        spectrum: Union[np.ndarray, List[float]],
+        source_wavelengths: Optional[Union[np.ndarray, List[float]]] = None,
+        reflectance_scale: str = "auto",
+    ) -> Dict[str, Any]:
+        """Run complete inference on a single VNIR hyperspectral reflectance signature.
 
         Args:
-            spectrum: 1D array or list of calibrated reflectance values (400-1000 nm).
+            spectrum: 1D array or list of reflectance values (0-1, 0-100%, or 0-10000 DN).
+            source_wavelengths: Optional wavelength array (nm) for sensor resampling onto trained grid.
+            reflectance_scale: Scaling mode ('auto', 'unit', 'percent', or 'dn_10000').
 
         Returns:
-            Dictionary containing disease diagnosis, confidence, DSI, risk rating, and VIs.
+            Dictionary containing disease diagnosis, confidence, DSI, risk rating, VIs, and explanation.
         """
-        spectrum_arr = np.asarray(spectrum, dtype=np.float64).reshape(1, -1)
-        expected_bands = len(self.wavelengths)
-
-        if spectrum_arr.shape[1] != expected_bands:
-            raise ValueError(
-                f"Input spectrum has {spectrum_arr.shape[1]} bands; expected {expected_bands} bands."
-            )
-
-        if np.isnan(spectrum_arr).any() or np.isinf(spectrum_arr).any():
-            raise ValueError("Input spectrum contains NaN or infinite values.")
-
-        if np.any(spectrum_arr < 0.0) or np.any(spectrum_arr > 1.0):
-            raise ValueError("Reflectance values must be bounded between 0.0 and 1.0.")
+        spectrum_arr, adapter_meta = self._adapt_single_spectrum(
+            spectrum, source_wavelengths=source_wavelengths, reflectance_scale=reflectance_scale
+        )
 
         # 1. Preprocess spectra & extract features (VIs + PCA)
         spectra_proc, X_feats = self._preprocess_and_extract(spectrum_arr)
@@ -295,16 +337,22 @@ class TerraSpectraInferenceEngine:
             "uncertainty_reason": guardrail["uncertainty_reason"],
             "vegetation_indices": vi_dict,
             "explanation": explanation,
+            "adapter_metadata": adapter_meta,
             "wavelengths_nm": self.wavelengths.tolist(),
             "reflectance_values": spectrum_arr[0].tolist(),
         }
 
-    def predict_batch(self, df: pd.DataFrame) -> pd.DataFrame:
+    def predict_batch(
+        self,
+        df: pd.DataFrame,
+        source_wavelengths: Optional[Union[np.ndarray, List[float]]] = None,
+        reflectance_scale: str = "auto",
+    ) -> pd.DataFrame:
         """Run resilient batch inference on multiple samples from a DataFrame.
 
-        Validates spectral rows individually, quarantining rows with non-numeric,
-        NaN, infinite, or out-of-bounds reflectance values instead of failing the
-        entire batch. Appends disease_stage and agronomic_recommendation for valid rows.
+        Supports sensor unit auto-scaling (0-1, 0-100%, 0-10000 DN), arbitrary VNIR
+        band_<wl> grids via interpolation resampling, and row-level quarantine of
+        non-numeric, NaN, infinite, or out-of-bounds spectra.
         """
         if not isinstance(df, pd.DataFrame):
             raise TypeError("Expected input to be a pandas DataFrame.")
@@ -312,18 +360,46 @@ class TerraSpectraInferenceEngine:
             raise ValueError("Input DataFrame is empty.")
 
         missing_cols = [c for c in self.band_columns if c not in df.columns]
-        if missing_cols:
-            raise ValueError(
-                f"Input dataframe is missing {len(missing_cols)} required band columns (e.g. {missing_cols[:3]})."
-            )
+        if not missing_cols and source_wavelengths is None:
+            numeric_bands = df[self.band_columns].apply(pd.to_numeric, errors="coerce")
+            spectra = numeric_bands.to_numpy(dtype=np.float64)
+            src_wl = self.wavelengths
+        else:
+            try:
+                parsed_cols, parsed_wl = parse_band_columns(list(df.columns))
+            except ValueError as exc:
+                raise ValueError(
+                    f"Input dataframe is missing {len(missing_cols)} required band columns (e.g. {missing_cols[:3]})."
+                ) from exc
 
-        numeric_bands = df[self.band_columns].apply(pd.to_numeric, errors="coerce")
-        spectra = numeric_bands.to_numpy(dtype=np.float64)
+            src_wl = (
+                np.asarray(source_wavelengths, dtype=np.float64).ravel()
+                if source_wavelengths is not None
+                else parsed_wl
+            )
+            if len(src_wl) != len(parsed_cols) or len(src_wl) < 10:
+                raise ValueError(
+                    f"Input dataframe is missing {len(missing_cols)} required band columns (e.g. {missing_cols[:3]})."
+                )
+            numeric_bands = df[parsed_cols].apply(pd.to_numeric, errors="coerce")
+            spectra = numeric_bands.to_numpy(dtype=np.float64)
+
+        spectra, _ = normalize_reflectance_scale(spectra, scale_mode=reflectance_scale)
 
         non_finite_mask = ~np.isfinite(spectra).all(axis=1)
         finite_only = np.where(np.isfinite(spectra), spectra, 0.5)
         out_of_bounds_mask = ((finite_only < 0.0) | (finite_only > 1.0)).any(axis=1)
         valid_mask = (~non_finite_mask) & (~out_of_bounds_mask)
+
+        # Resample valid rows if source wavelength grid differs from trained grid
+        if np.any(valid_mask) and (
+            len(src_wl) != len(self.wavelengths) or not np.allclose(src_wl, self.wavelengths, atol=1e-6)
+        ):
+            resampled_valid = resample_spectra_to_grid(spectra[valid_mask], src_wl, self.wavelengths)
+            resampled_valid = np.clip(resampled_valid, 0.0, 1.0)
+            target_spectra = np.full((len(df), len(self.wavelengths)), np.nan, dtype=np.float64)
+            target_spectra[valid_mask] = resampled_valid
+            spectra = target_spectra
 
         validation_errors: List[str] = []
         for idx in range(len(df)):
@@ -376,3 +452,21 @@ class TerraSpectraInferenceEngine:
             results_df.loc[valid_mask, "uncertainty_reason"] = [g["uncertainty_reason"] for g in guardrails]
 
         return results_df
+
+    def predict_from_file(
+        self,
+        file_path: str,
+        source_wavelengths: Optional[Union[np.ndarray, List[float]]] = None,
+        reflectance_scale: str = "auto",
+    ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+        """Load a CSV, NumPy (.npy), or ENVI (.hdr) hyperspectral file and run batch inference."""
+        standardized_df, ingestion_meta = load_hyperspectral_file(
+            file_path,
+            source_wavelengths=source_wavelengths,
+            target_wavelengths=self.wavelengths,
+            reflectance_scale=reflectance_scale,
+            resample=True,
+        )
+        # Reflectance scaling was already applied during ingestion; run batch with 'unit' to avoid double-scaling
+        results_df = self.predict_batch(standardized_df, reflectance_scale="unit")
+        return results_df, ingestion_meta
