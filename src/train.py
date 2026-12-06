@@ -103,7 +103,7 @@ def train_and_benchmark_models(
     df = loader.load_data()
     wavelengths = loader.wavelengths
     band_cols = loader.band_columns
-    print(f"[1/7] Data loaded: {len(df)} samples across {len(band_cols)} bands ({wavelengths[0]}-{wavelengths[-1]} nm).")
+    print(f"[1/8] Data loaded: {len(df)} samples across {len(band_cols)} bands ({wavelengths[0]}-{wavelengths[-1]} nm).")
 
     # 2. Partition dataset
     splits = split_and_partition_data(df, band_cols, test_size=0.2, random_state=random_state)
@@ -119,7 +119,7 @@ def train_and_benchmark_models(
     y_dpi_test = splits["y_dpi_test"]
     y_stage_train = splits["y_stage_train"]
     y_stage_test = splits["y_stage_test"]
-    print(f"[2/7] Stratified split: {len(X_train_raw)} train samples, {len(X_test_raw)} test samples.")
+    print(f"[2/8] Stratified split: {len(X_train_raw)} train samples, {len(X_test_raw)} test samples.")
 
     # 3. Fit spectral denoiser strictly on train partition (keeps physical [1e-6, 1.0] reflectance for VIs)
     preprocessor = SpectralPreprocessor(
@@ -134,7 +134,7 @@ def train_and_benchmark_models(
     preprocessor.fit(X_train_raw)
     X_train_proc = preprocessor.transform(X_train_raw)
     X_test_proc = preprocessor.transform(X_test_raw)
-    print("[3/7] Spectral Preprocessing completed: Savitzky-Golay denoising (VI-safe reflectance) applied.")
+    print("[3/8] Spectral Preprocessing completed: Savitzky-Golay denoising (VI-safe reflectance) applied.")
 
     # 4. Fit feature extractor (Vegetation Indices + PCA) on preprocessed spectra
     n_pca = 10
@@ -144,7 +144,7 @@ def train_and_benchmark_models(
     X_test_feats = feature_extractor.transform(X_test_proc, wavelengths)
 
     feature_names = get_feature_names(n_pca)
-    print(f"[4/7] Feature extraction completed: {X_train_feats.shape[1]} engineered features (VIs + PCA).")
+    print(f"[4/8] Feature extraction completed: {X_train_feats.shape[1]} engineered features (VIs + PCA).")
     print(f"      Top 5 diagnostic bands: {feature_extractor.top_band_wavelengths[:5]} nm")
 
     # Save processed tabular datasets (including DPI & severity stage for stratified evaluation)
@@ -205,7 +205,7 @@ def train_and_benchmark_models(
     }
 
     # 6. Train and benchmark classifiers with 5-fold CV
-    print("\n[5/7] Benchmarking Disease Classification Models (5-Fold Stratified CV)...")
+    print("\n[5/8] Benchmarking Disease Classification Models (5-Fold Stratified CV)...")
     classifier_results = []
     trained_classifiers = {}
 
@@ -246,7 +246,7 @@ def train_and_benchmark_models(
     print(f"\nChampion Classifier Selected: {best_clf_name} (Test Macro F1: {clf_summary_df.iloc[0]['Test_F1_Macro']:.4f})")
 
     # 7. Train Disease Severity Regressors (for DSI % forecasting) with 5-fold CV
-    print("\n[6/7] Training Disease Severity & Progression Regressors (5-Fold CV + Holdout DSI %)...")
+    print("\n[6/8] Training Disease Severity & Progression Regressors (5-Fold CV + Holdout DSI %)...")
     regressors = {
         "Random Forest Regressor": RandomForestRegressor(n_estimators=100, max_depth=10, random_state=random_state),
         "HistGradientBoosting Regressor": HistGradientBoostingRegressor(max_iter=100, random_state=random_state),

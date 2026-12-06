@@ -5,7 +5,7 @@ import os
 import sys
 
 # Force UTF-8 output on Windows to support Unicode characters
-if sys.platform == "win32":
+if sys.platform == "win32" and hasattr(sys.stdout, "buffer"):
     import io
     sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
 
