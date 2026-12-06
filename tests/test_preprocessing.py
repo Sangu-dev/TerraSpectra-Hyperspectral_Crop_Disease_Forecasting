@@ -96,3 +96,15 @@ def test_multiplicative_scatter_correction(dummy_spectra):
     with pytest.raises(ValueError, match="Zero slope"):
         multiplicative_scatter_correction(flat_spectra, reference=ref)
 
+
+def test_preprocessing_accepts_list_input(dummy_spectra):
+    spectra_list = dummy_spectra[:4].tolist()
+    smoothed = savitzky_golay_smooth(spectra_list, window_length=11, polyorder=2, deriv=0)
+    snv = standard_normal_variate(spectra_list)
+    prep = SpectralPreprocessor(use_sg=True, use_derivative=True, use_snv=True, standardize=True)
+    transformed = prep.fit_transform(spectra_list)
+
+    assert smoothed.shape == (4, 151)
+    assert snv.shape == (4, 151)
+    assert transformed.shape == (4, 151 * 2)
+

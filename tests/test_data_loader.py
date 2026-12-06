@@ -137,3 +137,11 @@ def test_load_hyperspectral_npy_cube_and_envi(tmp_path):
     assert meta_envi["resampled"] is True
     assert meta_envi["output_bands"] == 151
 
+
+def test_load_hyperspectral_mismatched_wavelengths_raises_error(tmp_path):
+    npy_path = tmp_path / "mismatch.npy"
+    np.save(npy_path, np.full((2, 151), 0.3))
+    wrong_wl = np.arange(400, 900, 10, dtype=np.float64)
+    with pytest.raises(ValueError, match="does not match spectra band count"):
+        load_hyperspectral_file(str(npy_path), source_wavelengths=wrong_wl, resample=False)
+

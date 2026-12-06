@@ -197,3 +197,19 @@ def test_sensor_adapter_resampling_and_scaling_single_and_batch(engine, tmp_path
     assert ingest_meta["resampled"] is True
     assert (file_df["predicted_condition"] == "Healthy").all()
 
+
+def test_empty_and_multidim_single_spectrum_raises_error(engine):
+    with pytest.raises(ValueError, match="empty"):
+        engine.predict_single_spectrum([])
+
+    multi_row = np.full((2, 151), 0.3)
+    with pytest.raises(ValueError, match="Expected a 1D spectrum"):
+        engine.predict_single_spectrum(multi_row)
+
+
+def test_batch_prediction_mismatched_source_wavelengths_raises_error(engine):
+    df = pd.read_csv("dataset/raw/wheat_hyperspectral_signatures.csv").head(2)
+    wrong_wl = np.arange(400, 900, 10, dtype=np.float64)
+    with pytest.raises(ValueError, match="source_wavelengths length"):
+        engine.predict_batch(df, source_wavelengths=wrong_wl)
+
