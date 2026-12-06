@@ -136,6 +136,15 @@ def load_sample_dataset():
 
 
 @st.cache_data
+def load_model_metadata() -> Optional[Dict[str, Any]]:
+    """Load serialized model training metadata for sidebar and benchmark display."""
+    if MODEL_METADATA_PATH.exists():
+        with open(MODEL_METADATA_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return None
+
+
+@st.cache_data
 def compute_healthy_envelope(
     raw_df: Optional[pd.DataFrame], band_cols: Tuple[str, ...]
 ) -> Optional[Tuple[np.ndarray, np.ndarray]]:
@@ -189,6 +198,8 @@ def parse_uploaded_single_spectrum(
 
     Returns a tuple of (normalized DataFrame with `sample_label` and `expected_bands`, adapter metadata).
     """
+    if custom_wl_bounds[0] >= custom_wl_bounds[1]:
+        raise ValueError("Wavelength grid minimum must be strictly less than grid maximum.")
     ext = os.path.splitext(filename.lower())[1]
     src_wl: Optional[np.ndarray] = None
     labels: List[str] = []
@@ -341,6 +352,8 @@ def parse_uploaded_batch_files(
     """Parse uploaded CSV, NumPy (.npy), or ENVI (.hdr + companion binary) files for batch inference."""
     if not uploaded_files:
         raise ValueError("No files uploaded.")
+    if custom_wl_bounds[0] >= custom_wl_bounds[1]:
+        raise ValueError("Wavelength grid minimum must be strictly less than grid maximum.")
 
     file_map = {os.path.basename(f.name): f.getvalue() for f in uploaded_files}
     exts = {os.path.splitext(name.lower())[1]: name for name in file_map.keys()}
@@ -621,14 +634,20 @@ def main():
         ],
     )
 
+    model_meta = load_model_metadata() or {}
+    clf_acc = model_meta.get("champion_classifier_metrics", {}).get("Test_Accuracy")
+    reg_r2 = model_meta.get("champion_regressor_metrics", {}).get("Test_R2")
+    acc_str = f"{clf_acc * 100:.2f}%" if isinstance(clf_acc, (int, float)) else "N/A"
+    r2_str = f"{reg_r2:.4f}" if isinstance(reg_r2, (int, float)) else "N/A"
+
     st.sidebar.markdown("---")
     st.sidebar.markdown(
-        """
+        f"""
         **Project Information**  
         • **Project:** TerraSpectra  
         • **Target Crop:** Winter Wheat (*Triticum aestivum*)  
         • **Bands:** 151 Bands (400–1000 nm)  
-        • **Accuracy:** 95.42% | **$R^2$:** 0.9812  
+        • **Accuracy:** {acc_str} | **$R^2$:** {r2_str}  
         """
     )
 
@@ -645,7 +664,7 @@ def main():
     if menu == "🌾 Live Spectrum Diagnosis & Forecasting":
         st.subheader("Single Canopy Spectral Diagnosis")
         st.write(
-            "Select a pre-loaded field sample, simulate pathogen stress interactively, or upload a single-sample CSV/JSON spectrum to run real-time inference."
+            "Select a pre-loaded field sample, simulate pathogen stress interactively, or upload a single-sample CSV, JSON, or NPY spectrum to run real-time inference."
         )
 
         healthy_envelope = (
@@ -659,7 +678,7 @@ def main():
             [
                 "📂 Preset Benchmark Sample",
                 "🧪 Interactive Disease Simulator",
-                "📤 Upload Single Spectrum (CSV / JSON)",
+                "📤 Upload Single Spectrum (CSV / JSON / NPY)",
             ],
             horizontal=True,
         )
@@ -1310,7 +1329,7 @@ def main():
     # -------------------------------------------------------------
     elif menu == "🏆 Model Benchmark Dashboard":
         st.subheader("Model Evaluation & Diagnostic Benchmarks")
-        st.write("Comprehensive benchmarking across 5 classification algorithms and 2 disease severity regressors.")
+        st.write("Comprehensive benchmarking across 6 classification model configurations and 2 disease severity regressors.")
 
         if MODEL_METADATA_PATH.exists():
             with open(MODEL_METADATA_PATH, "r", encoding="utf-8") as f:
