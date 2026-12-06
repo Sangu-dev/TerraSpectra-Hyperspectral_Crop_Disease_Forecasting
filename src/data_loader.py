@@ -252,6 +252,11 @@ def load_hyperspectral_file(
     else:
         raise ValueError(f"Unsupported hyperspectral file format '{ext}'. Supported: .csv, .npy, .hdr")
 
+    if len(src_wl) != spectra.shape[1]:
+        raise ValueError(
+            f"Source wavelengths length ({len(src_wl)}) does not match spectra band count ({spectra.shape[1]})."
+        )
+
     meta["source_bands"] = int(spectra.shape[1])
     meta["source_wavelength_range_nm"] = [float(np.min(src_wl)), float(np.max(src_wl))]
 

@@ -29,6 +29,7 @@ def savitzky_golay_smooth(
     Returns:
         Filtered spectral array of same shape.
     """
+    spectra = np.asarray(spectra, dtype=np.float64)
     if spectra.ndim != 2:
         raise ValueError(f"Expected 2D spectra array of shape [n_samples, n_bands], got {spectra.ndim}D.")
     n_bands = spectra.shape[1]
@@ -59,6 +60,9 @@ def standard_normal_variate(spectra: np.ndarray, eps: float = 1e-9) -> np.ndarra
     Returns:
         Scatter-corrected spectral array.
     """
+    spectra = np.asarray(spectra, dtype=np.float64)
+    if spectra.ndim != 2:
+        raise ValueError(f"Expected 2D spectra array of shape [n_samples, n_bands], got {spectra.ndim}D.")
     mean_s = np.mean(spectra, axis=1, keepdims=True)
     std_s = np.std(spectra, axis=1, keepdims=True)
     return (spectra - mean_s) / (std_s + eps)
@@ -76,8 +80,13 @@ def multiplicative_scatter_correction(
     Returns:
         Tuple of (corrected spectra array, reference spectrum array).
     """
+    spectra = np.asarray(spectra, dtype=np.float64)
+    if spectra.ndim != 2:
+        raise ValueError(f"Expected 2D spectra array of shape [n_samples, n_bands], got {spectra.ndim}D.")
     if reference is None:
         reference = np.mean(spectra, axis=0)
+    else:
+        reference = np.asarray(reference, dtype=np.float64)
 
     corrected = np.zeros_like(spectra)
     for i in range(spectra.shape[0]):
@@ -139,7 +148,8 @@ class SpectralPreprocessor:
 
     def _transform_spectral(self, X: np.ndarray) -> np.ndarray:
         """Internal spectral transformations without feature scaling."""
-        transformed = np.asarray(X, dtype=np.float64).copy()
+        raw_x = np.asarray(X, dtype=np.float64)
+        transformed = raw_x.copy()
 
         if self.use_sg:
             smoothed = savitzky_golay_smooth(
@@ -152,7 +162,7 @@ class SpectralPreprocessor:
 
         if self.use_derivative:
             deriv1 = savitzky_golay_smooth(
-                X, window_length=self.sg_window, polyorder=self.sg_poly, deriv=1
+                raw_x, window_length=self.sg_window, polyorder=self.sg_poly, deriv=1
             )
             transformed = np.hstack([transformed, deriv1])
 

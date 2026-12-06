@@ -236,7 +236,14 @@ class TerraSpectraInferenceEngine:
         reflectance_scale: str = "auto",
     ) -> Tuple[np.ndarray, Dict[str, Any]]:
         """Validate, unit-scale, and optionally resample a single spectrum onto the trained VNIR grid."""
-        spectrum_arr = np.asarray(spectrum, dtype=np.float64).reshape(1, -1)
+        raw_arr = np.asarray(spectrum, dtype=np.float64)
+        if raw_arr.size == 0:
+            raise ValueError("Input spectrum is empty.")
+        if raw_arr.ndim > 2 or (raw_arr.ndim == 2 and raw_arr.shape[0] != 1):
+            raise ValueError(
+                f"Expected a 1D spectrum or 2D array with 1 sample, got shape {raw_arr.shape}."
+            )
+        spectrum_arr = raw_arr.reshape(1, -1)
         source_bands = int(spectrum_arr.shape[1])
 
         if np.isnan(spectrum_arr).any() or np.isinf(spectrum_arr).any():
@@ -378,9 +385,14 @@ class TerraSpectraInferenceEngine:
                 if source_wavelengths is not None
                 else parsed_wl
             )
-            if len(src_wl) != len(parsed_cols) or len(src_wl) < 10:
+            if len(src_wl) != len(parsed_cols):
                 raise ValueError(
-                    f"Input dataframe is missing {len(missing_cols)} required band columns (e.g. {missing_cols[:3]})."
+                    f"source_wavelengths length ({len(src_wl)}) does not match detected band columns ({len(parsed_cols)})."
+                )
+            if len(src_wl) < 10:
+                raise ValueError(
+                    f"At least 10 spectral band columns are required for resampling; got {len(src_wl)} "
+                    f"(missing {len(missing_cols)} required band columns, e.g. {missing_cols[:3]})."
                 )
             numeric_bands = df[parsed_cols].apply(pd.to_numeric, errors="coerce")
             spectra = numeric_bands.to_numpy(dtype=np.float64)

@@ -37,8 +37,12 @@ def compute_vegetation_indices(spectra: np.ndarray, wavelengths: np.ndarray) -> 
     Returns:
         DataFrame of calculated vegetation indices for each sample.
     """
+    spectra = np.asarray(spectra, dtype=np.float64)
+    wavelengths = np.asarray(wavelengths, dtype=np.float64)
     if spectra.ndim != 2:
         raise ValueError(f"Expected 2D spectra array of shape [n_samples, n_bands], got {spectra.ndim}D array.")
+    if wavelengths.ndim != 1:
+        raise ValueError(f"Expected 1D wavelengths array, got {wavelengths.ndim}D array.")
     if len(wavelengths) != spectra.shape[1]:
         raise ValueError(
             f"Dimension mismatch: wavelengths length ({len(wavelengths)}) != spectra band count ({spectra.shape[1]})."
